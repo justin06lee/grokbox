@@ -244,11 +244,14 @@ func cmdMembers(ctx context.Context, args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(members)
 	}
 	for _, m := range members {
-		you := ""
-		if m.Name == s.cl.Name {
-			you = "  (you)"
+		tag := ""
+		switch {
+		case m.Name == s.cl.Name:
+			tag = "  (you)"
+		case m.Bot:
+			tag = "  (bot)" // has a hook registered: woken by mentions
 		}
-		fmt.Printf("%s%s\n", m.Name, you)
+		fmt.Printf("%s%s\n", m.Name, tag)
 	}
 	return nil
 }

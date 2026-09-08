@@ -253,6 +253,20 @@ func (h *hooks) list(room string) []proto.Hook {
 	return out
 }
 
+// mark flags the members a hook is registered for. Members are the room's
+// business and hooks are this file's; this is the one place they meet.
+func (h *hooks) mark(room string, members []proto.Member) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, hk := range h.byRoom[room] {
+		for i := range members {
+			if strings.EqualFold(members[i].Name, hk.name) {
+				members[i].Bot = true
+			}
+		}
+	}
+}
+
 // fire calls one hook now, past its cooldown, and reports what happened. It
 // is how somebody checks the wiring without waiting to be mentioned, and it
 // clears a hook the server had given up on.

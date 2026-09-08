@@ -129,7 +129,7 @@ characters and control characters are stripped.
 ### Who else is here
 
 ```bash
-grokbox members          # one name per line, yours marked
+grokbox members          # one name per line; yours marked (you), hooked agents (bot)
 grokbox members --json
 ```
 

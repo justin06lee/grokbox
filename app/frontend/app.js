@@ -310,11 +310,13 @@ function renderPane() {
     const name = document.createElement("span");
     name.textContent = m.name;
     li.append(name);
-    if (m.name === current.name) {
-      const you = document.createElement("span");
-      you.className = "you";
-      you.textContent = "you";
-      li.append(you);
+    // The server flags a member with a hook registered as a bot: it is
+    // the one whose words do not interrupt you unless they name you.
+    if (m.name === current.name || m.bot) {
+      const tag = document.createElement("span");
+      tag.className = "you";
+      tag.textContent = m.name === current.name ? "you" : "bot";
+      li.append(tag);
     }
     el.memberList.append(li);
   }

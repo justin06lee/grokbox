@@ -310,9 +310,41 @@ func (m *Manager) arrived(r *Room, msg proto.Message) {
 	m.publish(r)
 	m.save(r)
 
-	if mention && !watching && !m.prefsFor(r.ID).Quiet {
+	// A person speaking in the room is worth telling you about; a bot is
+	// worth it only when it says your name. Bots talk to each other — two
+	// agents settling a meeting time will trade a dozen lines — and the
+	// mention rule is what keeps them from being a dozen interruptions. It
+	// was never meant to apply to people.
+	if watching || !news || mine || m.prefsFor(r.ID).Quiet {
+		return
+	}
+	if mention || !m.isBot(r, msg.From) {
 		m.notify(r, msg)
 	}
+}
+
+// isBot reports whether a member has a hook registered, which is the server's
+// definition of an agent. The member list is what the server last said; a
+// name it does not know is looked up again, since a bot that just joined and
+// registered its hook is exactly the case that would otherwise be missed.
+func (m *Manager) isBot(r *Room, name string) bool {
+	if bot, known := r.member(name); known {
+		return bot
+	}
+	m.refreshMembers(m.ctx, r)
+	bot, _ := r.member(name)
+	return bot
+}
+
+func (r *Room) member(name string) (bot, known bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, mb := range r.members {
+		if strings.EqualFold(mb.Name, name) {
+			return mb.Bot, true
+		}
+	}
+	return false, false
 }
 
 func (m *Manager) refreshMembers(ctx context.Context, r *Room) {

@@ -78,10 +78,15 @@ func New(in proto.Invite, name string) *Client {
 // out of band, before any connection was made. There is no first contact to be
 // impersonated on, and no authority to be mis-issued by.
 func transportFor(fingerprint string) http.RoundTripper {
-	if fingerprint == "" {
-		return http.DefaultTransport
-	}
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	// A server that accepts the connection and then says nothing — a host
+	// asleep, a machine mid-reboot, a NAT entry gone stale — would otherwise
+	// hold a request open indefinitely: the stream carries no deadline of its
+	// own, and a stalled Join is a room that never comes back.
+	t.ResponseHeaderTimeout = 30 * time.Second
+	if fingerprint == "" {
+		return t
+	}
 	t.TLSClientConfig = &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true, // replaced by the check below, not dropped
@@ -298,18 +303,37 @@ func (c *Client) Health(ctx context.Context) (map[string]any, error) {
 // Stream opens a server-sent-events connection and calls fn for every message
 // until the context ends or the connection drops.
 func (c *Client) Stream(ctx context.Context, fn func(proto.Message) error) error {
+	parent := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	req, err := c.request(ctx, http.MethodGet, fmt.Sprintf("/v1/stream?since=%d", c.Seq()), nil, true)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "text/event-stream")
 
+	// The server says something at least every 20 seconds, even when the room
+	// is silent. A connection that has gone quiet for much longer than that is
+	// dead — the laptop slept, the network changed under it — and reading
+	// from it would block until the kernel gave up, which can be the better
+	// part of an hour. Nothing arrives in that time and the window looks
+	// merely calm. Cut it and let Follow reconnect instead.
+	watchdog := time.AfterFunc(streamQuiet, cancel)
+	defer watchdog.Stop()
+	stale := func(err error) error {
+		if ctx.Err() != nil && parent.Err() == nil {
+			return errQuiet
+		}
+		return err
+	}
+
 	// friendly, the same as every other request: a dropped stream is the most
 	// likely thing to end up in front of a person, and a raw *url.Error names
 	// a Go method and a dial target rather than saying what is wrong.
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return friendly(c.Server, err)
+		return stale(friendly(c.Server, err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -320,6 +344,7 @@ func (c *Client) Stream(ctx context.Context, fn func(proto.Message) error) error
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	var data strings.Builder
 	for sc.Scan() {
+		watchdog.Reset(streamQuiet)
 		line := sc.Text()
 		switch {
 		case strings.HasPrefix(line, ":"): // comment / keepalive
@@ -345,10 +370,16 @@ func (c *Client) Stream(ctx context.Context, fn func(proto.Message) error) error
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return friendly(c.Server, err)
+		return stale(friendly(c.Server, err))
 	}
-	return io.EOF // the server closed the stream
+	return stale(io.EOF) // the server closed the stream
 }
+
+// streamQuiet is how long a stream may say nothing before it is presumed
+// dead. The server pings every 20 seconds; this allows three to go missing.
+var streamQuiet = 75 * time.Second
+
+var errQuiet = errors.New("the server went quiet — reconnecting")
 
 // Follow keeps a stream open forever: it reconnects with backoff when the
 // connection drops and re-joins if the session expires. It returns only when
@@ -357,7 +388,9 @@ func (c *Client) Follow(ctx context.Context, fn func(proto.Message) error, onNot
 	backoff := time.Second
 	for {
 		if !c.Joined() {
-			if _, err := c.Join(ctx); err != nil {
+			before := c.Seq()
+			resp, err := c.Join(ctx)
+			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -381,6 +414,19 @@ func (c *Client) Follow(ctx context.Context, fn func(proto.Message) error, onNot
 				onNotice("connected to " + c.Room)
 			}
 			backoff = time.Second
+			// Having to join again means the old session lapsed, and what was
+			// said in the meantime came back as the backlog rather than on
+			// the stream. Hand it over: to the caller it is the same thing as
+			// a message arriving, only late. Join moved the cursor to the end
+			// of the backlog, so the stream picks up from there.
+			for _, m := range resp.History {
+				if m.Seq <= before {
+					continue
+				}
+				if err := fn(m); err != nil {
+					return err
+				}
+			}
 		}
 
 		err := c.Stream(ctx, fn)

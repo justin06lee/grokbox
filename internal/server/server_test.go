@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -466,5 +467,80 @@ func TestPlainHTTPServerPublishesNoFingerprint(t *testing.T) {
 	}
 	if srv.TLSConfig() != nil {
 		t.Fatal("a plain HTTP server built a TLS config")
+	}
+}
+
+// A session that lapses — the idle timeout got it while the laptop slept —
+// makes Follow join again. What was said in the meantime comes back in that
+// join's backlog, and it must reach the caller like any other message: a
+// window that dropped it would show a room going quiet that never did.
+func TestFollowReplaysWhatItMissedWhileTheSessionLapsed(t *testing.T) {
+	_, in := newTestServer(t, server.Config{Idle: 300 * time.Millisecond})
+	alice := join(t, in, "alice")
+	bob := join(t, in, "bob")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan proto.Message, 64)
+	go alice.Follow(ctx, func(m proto.Message) error {
+		got <- m
+		return nil
+	}, nil)
+
+	// Both sessions are reaped; alice's stream is told to go. Bob comes back
+	// and speaks before alice's Follow has got round to rejoining.
+	time.Sleep(700 * time.Millisecond)
+	if _, err := bob.Join(context.Background()); err != nil {
+		t.Fatalf("bob could not rejoin: %v", err)
+	}
+	if _, err := bob.Say(context.Background(), "said while alice was out"); err != nil {
+		t.Fatalf("bob could not speak: %v", err)
+	}
+
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case m := <-got:
+			if m.Kind == proto.KindChat && m.From == "bob" && m.Text == "said while alice was out" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("alice's Follow never delivered what bob said while her session was lapsed")
+		}
+	}
+}
+
+// The member list says which members are bots, meaning a hook is registered
+// under the name. It is how a window tells an agent from a person.
+func TestMembersFlagTheOnesWithHooks(t *testing.T) {
+	_, in := newTestServer(t, server.Config{Hooks: true, HookPrivate: true})
+	alice := join(t, in, "alice")
+	bot := join(t, in, "navi")
+	w := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer w.Close()
+	if _, err := bot.AddHook(context.Background(), w.URL, "k", nil); err != nil {
+		t.Fatalf("hook add: %v", err)
+	}
+
+	members, err := alice.Members(context.Background())
+	if err != nil {
+		t.Fatalf("members: %v", err)
+	}
+	flags := map[string]bool{}
+	for _, m := range members {
+		flags[m.Name] = m.Bot
+	}
+	if !flags["navi"] || flags["alice"] {
+		t.Fatalf("bot flags wrong: %v", flags)
+	}
+	// And in the backlog a newcomer gets on joining.
+	resp, err := client.New(in, "carol").Join(context.Background())
+	if err != nil {
+		t.Fatalf("carol join: %v", err)
+	}
+	for _, m := range resp.Members {
+		if m.Name == "navi" && !m.Bot {
+			t.Fatal("join response does not flag navi as a bot")
+		}
 	}
 }

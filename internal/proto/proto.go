@@ -56,10 +56,13 @@ type Message struct {
 	Time time.Time `json:"time"`
 }
 
-// Member is a participant currently in a room.
+// Member is a participant currently in a room. Bot is set when a hook is
+// registered under the name: the server wakes that member on mentions, and a
+// window can tell an agent's words from a person's.
 type Member struct {
 	Name   string    `json:"name"`
 	Joined time.Time `json:"joined"`
+	Bot    bool      `json:"bot,omitempty"`
 }
 
 // JoinRequest is the body of POST /v1/join. Token is optional: presenting a

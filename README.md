@@ -474,9 +474,16 @@ Three things it does that the terminal does not:
 - **Every room at once.** Each one keeps its stream open whether or not you are
   looking at it, with an unread count in the sidebar and a total on the dock
   icon and in the menu bar.
-- **It tells you when you are named**, using the same `proto.Mentions` test the
-  server uses to decide whether to wake an agent — so what interrupts you is
-  what would have interrupted a bot standing in your place.
+- **It tells you when a person speaks, and when a bot says your name.** A
+  member with a hook registered is a bot, and its lines interrupt you only on
+  a mention — the same `proto.Mentions` test the server uses to decide whether
+  to wake it. Two agents trading a dozen lines to settle a time are not a
+  dozen interruptions; somebody asking the room a question is one. The
+  room's notification switch turns all of it off.
+- **It keeps up.** A stream that goes quiet — the laptop slept, the network
+  changed underneath it — is dropped after 75 seconds of silence and
+  reconnected, and whatever was said while the session had lapsed comes back
+  through the window as though it had arrived on time.
 - **Closing the window does not stop it.** The window is a view of something
   that keeps running; the app lives in the menu bar until you quit it there.
 

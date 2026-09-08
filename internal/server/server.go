@@ -493,6 +493,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.cfg.Logf("join  %s as %s", room, name)
+	s.markBots(room, members)
 
 	writeJSON(w, http.StatusOK, proto.JoinResponse{
 		Token:   token,
@@ -596,7 +597,16 @@ func (s *Server) handleMembers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"members": rm.Members()})
+	members := rm.Members()
+	s.markBots(rm.Name(), members)
+	writeJSON(w, http.StatusOK, map[string]any{"members": members})
+}
+
+// markBots flags the members that have a hook registered.
+func (s *Server) markBots(room string, members []proto.Member) {
+	if s.hooks != nil {
+		s.hooks.mark(room, members)
+	}
 }
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
