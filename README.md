@@ -487,13 +487,24 @@ Three things it does that the terminal does not:
 - **Closing the window does not stop it.** The window is a view of something
   that keeps running; the app lives in the menu bar until you quit it there.
 
-**Where the notification comes from.** macOS only lets a properly signed app
-use the real notification API. An ad-hoc signed build — which is what `make
-app` produces, because signing for distribution needs an Apple Developer
-account — is refused, and the app falls back to the same `osascript` path
-`grokbox notify` uses. You still get told; it just wears the Script Editor icon
-until the app is signed. Install `terminal-notifier` and the fallback gets a
-better icon and a click that brings the app back.
+**Where the notification comes from.** macOS gives the real notification API
+— the app's own icon and name, a click that opens the room — only to an app it
+can vouch for: signed with an Apple-issued certificate, and running from where
+it was installed. Anything else is refused before any permission dialog, and
+the app falls back to the same `osascript` path `grokbox notify` uses. You
+still get told; the banner just wears the Script Editor icon, and the room's
+settings pane says why under the Notifications switch. Two things cause it:
+
+- **An ad-hoc signature**, which is what `make app` uses when it finds no
+  certificate. A free Apple ID gets you one: in Xcode, Settings → Accounts →
+  add the account → Manage Certificates → + → Apple Development. From then on
+  `make app` finds it and signs with it (`SIGN="..."` picks one by hand).
+- **Opening the zip from Downloads.** macOS runs an app straight from a
+  download out of a hidden read-only copy, and refuses that copy
+  notifications. Drag Grok Box into Applications and open it from there.
+
+Install `terminal-notifier` and the fallback at least gets a click that brings
+the app back.
 
 **Handing it to somebody else.** `make app-dist` produces a macOS `.zip` and a
 Windows `.exe`. Unsigned, so the first launch on someone else's Mac is

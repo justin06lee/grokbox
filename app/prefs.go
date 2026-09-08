@@ -36,6 +36,15 @@ type RoomPrefs struct {
 	Quiet bool `json:"quiet,omitempty"`
 }
 
+// title is what the room is called in this window: the nickname when one
+// has been given, else the room's own name.
+func (rp RoomPrefs) title(room string) string {
+	if rp.Nickname != "" {
+		return rp.Nickname
+	}
+	return room
+}
+
 // ProfilePrefs is you.
 type ProfilePrefs struct {
 	// Login is the GitHub account whose picture this is. Grok Bot signs in

@@ -14,6 +14,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"strings"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -143,6 +144,17 @@ func main() {
 		window.Show()
 		window.Focus()
 	}
+	// A clicked notification brings the window forward on the room it was
+	// about, whichever API raised it.
+	openRoom := func(id string) {
+		app.Event.Emit("grokbox:open", id)
+		show()
+	}
+	notes.OnNotificationResponse(func(res notifications.NotificationResult) {
+		if room, _ := res.Response.UserInfo["room"].(string); room != "" {
+			openRoom(room)
+		}
+	})
 
 	tray := app.SystemTray.New()
 	if runtime.GOOS == "darwin" {
@@ -164,7 +176,7 @@ func main() {
 		// is in front, rather than in the middle of somebody saying your name.
 		go func() {
 			ok, err := notes.RequestNotificationAuthorization()
-			rooms.AllowNotifications(ok && err == nil)
+			rooms.AllowNotifications(ok && err == nil, notificationsWhy(ok, err))
 			if err != nil {
 				app.Logger.Warn("no notification permission, using the fallback", "error", err)
 			}
@@ -204,4 +216,27 @@ func runDemo() {
 		log.Println("grokbox demo:", err)
 		os.Exit(1)
 	}
+}
+
+// notificationsWhy puts the refusal in terms of what to do about it. macOS
+// gives the system notification API only to an app it can vouch for: one
+// signed with an Apple-issued certificate, running from where it was
+// installed. Anything else — the ad-hoc signature `make app` falls back to,
+// a zip opened straight from Downloads, which macOS runs from a hidden
+// read-only copy — is refused before any permission dialog, and the app
+// notifies through a shell fallback that wears Script Editor's icon.
+func notificationsWhy(ok bool, err error) string {
+	if ok && err == nil {
+		return ""
+	}
+	if exe, _ := os.Executable(); strings.Contains(exe, "/AppTranslocation/") {
+		return "macOS is running this copy from a hidden folder because it was opened straight from a download. Move Grok Box into Applications and open it from there to get real notifications."
+	}
+	if err != nil && strings.Contains(err.Error(), "not allowed") {
+		return "macOS gives real notifications only to a signed build. Until then these come through a fallback that wears Script Editor's icon — see Notifications in the README for how to sign one."
+	}
+	if err != nil {
+		return "Real notifications are off: " + err.Error()
+	}
+	return "You turned notifications off for Grok Box in System Settings, so these come through a fallback."
 }

@@ -167,6 +167,18 @@ APP_BUNDLE := $(APP_DIR)/bin/$(APP_LABEL).app
 # not leave two of them in /Applications for the Finder to number.
 APP_DEST   := /Applications/$(APP_LABEL).app
 APP_WAS    := /Applications/$(APP_NAME).app
+# SIGN is the code-signing identity. macOS gives the real notification API —
+# our icon, our name, click to open the room — only to a build signed with an
+# Apple-issued certificate; an ad-hoc signature ("-") is refused before any
+# permission dialog, and the app falls back to a banner that wears Script
+# Editor's icon. A free Apple ID gets one: Xcode → Settings → Accounts → add
+# the account → Manage Certificates → + → Apple Development. After that this
+# picks it up by itself; pass SIGN="Developer ID Application: ..." to choose.
+SIGN ?= $(shell security find-identity -v -p codesigning 2>/dev/null \
+	| grep -oE '"(Apple Development|Developer ID Application)[^"]*"' | head -1 | tr -d '"')
+ifeq ($(SIGN),)
+SIGN := -
+endif
 # 13.0 is what the Wails Objective-C sources are built for; saying so here is
 # what silences a screenful of linker warnings about mismatched versions.
 export MACOSX_DEPLOYMENT_TARGET := 13.0
@@ -218,7 +230,8 @@ ifeq ($(shell uname -s),Darwin)
 		'</dict></plist>' \
 		> "$(APP_BUNDLE)/Contents/Info.plist"
 	@rm -rf $(APP_DIR)/bin/icon.iconset
-	@codesign --force --sign - --identifier $(APP_ID) "$(APP_BUNDLE)" 2>/dev/null \
+	@codesign --force --sign "$(SIGN)" --identifier $(APP_ID) "$(APP_BUNDLE)" 2>/dev/null \
+		&& echo "  signed as $(SIGN)" \
 		|| echo "  note: could not sign the bundle; notifications will use the fallback"
 endif
 

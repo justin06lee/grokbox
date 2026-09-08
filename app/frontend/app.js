@@ -49,6 +49,7 @@ const el = {
   paneInvite: $("pane-invite"),
   paneFp: $("pane-fp"),
   paneNotify: $("pane-notify"),
+  paneNotifyNote: $("pane-notify-note"),
   paneLeave: $("pane-leave"),
   ask: $("ask"),
   askTitle: $("ask-title"),
@@ -137,6 +138,12 @@ Events.On("grokbox:message", (e) => {
   const stick = nearBottom();
   addMessage(message);
   if (stick) scrollToEnd();
+});
+
+// A clicked notification lands on its room.
+Events.On("grokbox:open", (e) => {
+  const id = e.data;
+  if (id && rooms.some((r) => r.id === id)) openRoom(id);
 });
 
 Events.On("grokbox:profile", (e) => {
@@ -282,9 +289,15 @@ async function loadPane() {
   renderPane();
   if (!activeId) return;
   try {
-    const [code, fp] = await Promise.all([call("Invite", activeId), call("Fingerprint", activeId)]);
+    const [code, fp, note] = await Promise.all([
+      call("Invite", activeId), call("Fingerprint", activeId), call("Notifications"),
+    ]);
     el.paneInvite.value = code;
     el.paneFp.textContent = fp || "not pinned";
+    // Why the banners look wrong, when they do — the fallback wears another
+    // app's icon, and silence about that reads as a bug.
+    el.paneNotifyNote.textContent = note || "";
+    el.paneNotifyNote.hidden = !note;
   } catch (err) {
     el.paneInvite.value = "";
     el.paneFp.textContent = String(err).replace(/^Error:\s*/, "");

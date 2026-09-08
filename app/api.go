@@ -43,6 +43,10 @@ func (a *API) Leave(id string) error { return a.m.Leave(id) }
 // Version is the app's build version, shown in the sidebar footer.
 func (a *API) Version() string { return version }
 
+// Notifications is why the app is not using the system's own notifications,
+// or "" when it is. Shown under the switch in the settings pane.
+func (a *API) Notifications() string { return a.m.NotificationsNote() }
+
 // MarkUnread puts a room back in the state it was in before you opened it.
 func (a *API) MarkUnread(id string) error { return a.m.MarkUnread(id) }
 

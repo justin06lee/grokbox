@@ -144,11 +144,31 @@ type Manager struct {
 	// notify. It has to be asked, not assumed: an ad-hoc signed bundle is
 	// refused, and SendNotification then swallows the message rather than
 	// failing, so a notifier that trusted it would go quietly silent.
-	notesOK atomic.Bool
+	notesOK  atomic.Bool
+	notesWhy string // why not, in words for the settings pane
 }
 
-// AllowNotifications records the answer to the authorization request.
-func (m *Manager) AllowNotifications(ok bool) { m.notesOK.Store(ok) }
+// AllowNotifications records the answer to the authorization request. why,
+// when it was refused, is what the settings pane tells the person — the
+// fallback banner wears another app's icon, and without a word about it
+// that just looks like a bug.
+func (m *Manager) AllowNotifications(ok bool, why string) {
+	m.notesOK.Store(ok)
+	m.mu.Lock()
+	m.notesWhy = why
+	m.mu.Unlock()
+}
+
+// NotificationsNote is why notifications are on the fallback path, or ""
+// when the real ones work.
+func (m *Manager) NotificationsNote() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.notesOK.Load() {
+		return ""
+	}
+	return m.notesWhy
+}
 
 func NewManager() *Manager {
 	m := &Manager{prefs: loadPrefs()}
@@ -453,10 +473,12 @@ func (m *Manager) notify(r *Room, msg proto.Message) {
 	if len([]rune(body)) > 200 {
 		body = string([]rune(body)[:197]) + "…"
 	}
+	title := msg.From + " in " + m.prefsFor(r.ID).title(r.Room)
+	id := r.ID + "/" + strconv.FormatInt(msg.Seq, 10)
 	if m.notes != nil && m.notesOK.Load() {
 		err := m.notes.SendNotification(notifications.NotificationOptions{
-			ID:       r.ID + "/" + strconv.FormatInt(msg.Seq, 10),
-			Title:    msg.From + " in " + r.Room,
+			ID:       id,
+			Title:    title,
 			Body:     body,
 			ThreadID: r.ID,
 			Data:     map[string]any{"room": r.ID},
@@ -466,10 +488,9 @@ func (m *Manager) notify(r *Room, msg proto.Message) {
 		}
 	}
 	_ = desktop.Show(desktop.Notification{
-		Title:    "grokbox",
-		Subtitle: msg.From + " in " + r.Room,
-		Body:     body,
-		Group:    "grokbox-" + r.Room,
+		Title: title,
+		Body:  body,
+		Group: "grokbox-" + r.Room,
 		// terminal-notifier is the only one of these that can act on a click;
 		// where it is installed, the notification brings the app back.
 		Exec: []string{"open", "-b", bundleID},
