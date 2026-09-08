@@ -92,7 +92,9 @@ export const Call = {
   async ByName(name, ...args) {
     const method = name.split('.').pop();
     switch (method) {
-      case 'Version': return DEMO_VERSION;
+      // DEMO_VERSION is stamped by the Bun build of the single-file demo; the
+      // Go demo binary serves this file raw, so fall back to its own version.
+      case 'Version': return typeof DEMO_VERSION !== 'undefined' ? DEMO_VERSION : (new URLSearchParams(location.search).get('version') || 'dev');
       case 'Profile': return clone(profile);
       case 'Rooms': return joined ? [clone(room)] : [];
       case 'Open':

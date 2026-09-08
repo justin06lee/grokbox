@@ -10,6 +10,7 @@ package main
 import (
 	"embed"
 	"log"
+	neturl "net/url"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -195,7 +196,7 @@ func runDemo() {
 	})
 	app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name: "main", Title: "Grok Box", Width: 1080, Height: 720,
-		MinWidth: 720, MinHeight: 460, URL: "/?demo=1",
+		MinWidth: 720, MinHeight: 460, URL: "/?demo=1&version=" + neturl.QueryEscape(version),
 		Mac:              application.MacWindow{TitleBar: application.MacTitleBarHiddenInset, InvisibleTitleBarHeight: 48},
 		BackgroundColour: application.NewRGB(252, 252, 252),
 	})
