@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/grokbox.svg" alt="grokbox" width="330" />
+<img src="assets/header.svg" alt="grokbox: the crate for the terminal, the buddies for the desktop" width="640" />
 
 # grokbox
 
