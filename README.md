@@ -525,7 +525,8 @@ own notification service, with the app's name on them and a click that opens
 the room, and nothing has to be signed. The app sits in the tray through
 StatusNotifierItem — GNOME needs its AppIndicator extension (Ubuntu ships it
 on) — and the unread count is the tray item's title rather than a badge, since
-there is no dock to badge. It needs `libwebkit2gtk-4.1-dev` and `libgtk-3-dev`
+there is no dock to badge. Closing the window keeps the app running either
+way; opening Grok Box from the app grid again brings the window back. It needs `libwebkit2gtk-4.1-dev` and `libgtk-3-dev`
 to build; on an NVIDIA GPU it turns WebKit's DMA-BUF renderer off by itself,
 which is what stops the window coming up blank there. `grokbox window` opens
 the terminal chat in gnome-terminal, konsole, xfce4-terminal, alacritty, kitty
