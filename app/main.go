@@ -74,6 +74,10 @@ func main() {
 	dk := dock.New()
 	api := &API{m: rooms}
 
+	// show brings the window forward. Set once the window exists; wanted
+	// before that by the single-instance hook below.
+	var show func()
+
 	app := application.New(application.Options{
 		// The name macOS shows: in the menu bar, the dock, and the
 		// notification banners. The binary, the bundle and the CLI stay
@@ -108,6 +112,15 @@ func main() {
 		// room's name and neither stays connected.
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: bundleID,
+			// Opening the app again while it is running brings the window
+			// back. On macOS the dock does this by itself; on Linux the
+			// launcher icon is the only way back to a closed window when
+			// the desktop has no tray to click.
+			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
+				if show != nil {
+					show()
+				}
+			},
 		},
 		OnShutdown: rooms.Shutdown,
 	})
@@ -149,7 +162,7 @@ func main() {
 		rooms.SetFocus(false)
 	})
 
-	show := func() {
+	show = func() {
 		window.Show()
 		window.Focus()
 	}
