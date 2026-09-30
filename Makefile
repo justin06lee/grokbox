@@ -38,8 +38,18 @@ RESTART := .make-restart
 # — with a word about why — on a box without the headers. macOS keeps `make`
 # to the CLI: the app there is a signed bundle in /Applications, which is a
 # bigger thing to do to a machine than copying a binary.
+#
+# Wails builds against GTK4 and webkitgtk-6.0 by default, or against GTK3 and
+# webkit2gtk-4.1 with its gtk3 tag. Whichever pair of headers this machine
+# has is the one used; GTK3 first, because it is what Tauri and most
+# distributions already have installed, and it is what has been run here.
 ifeq ($(shell uname -s),Linux)
-LINUX_APP := $(shell pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null && echo yes)
+ifeq ($(shell pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null && echo yes),yes)
+LINUX_APP := yes
+APP_TAGS  := -tags gtk3
+else ifeq ($(shell pkg-config --exists webkitgtk-6.0 gtk4 2>/dev/null && echo yes),yes)
+LINUX_APP := yes
+endif
 endif
 
 all: build install $(if $(LINUX_APP),app-install) skill check-path
@@ -52,7 +62,7 @@ ifeq ($(shell uname -s),Linux)
 ifeq ($(LINUX_APP),yes)
 	@echo "  the app:       $(APP_LABEL) is in your app grid  ($(BINDIR)/$(APP_NAME)-app)"
 else
-	@echo "  the app:       skipped — install libwebkit2gtk-4.1-dev libgtk-3-dev and run make again"
+	@echo "  the app:       skipped — apt install libwebkit2gtk-4.1-dev libgtk-3-dev, then make again"
 endif
 endif
 	@echo
@@ -222,7 +232,7 @@ endif
 
 app-build:
 	@mkdir -p $(APP_DIR)/bin
-	cd $(APP_DIR) && go build -trimpath -ldflags '$(LDFLAGS)' -o bin/$(APP_NAME) .
+	cd $(APP_DIR) && go build $(APP_TAGS) -trimpath -ldflags '$(LDFLAGS)' -o bin/$(APP_NAME) .
 
 # macOS wants a bundle, not a binary: notifications need a bundle identifier,
 # and the dock badge needs something to sit on. Everywhere else this is a no-op.
