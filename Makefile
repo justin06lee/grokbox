@@ -226,7 +226,7 @@ app-build:
 
 # macOS wants a bundle, not a binary: notifications need a bundle identifier,
 # and the dock badge needs something to sit on. Everywhere else this is a no-op.
-app-bundle:
+app-bundle: app-build
 ifeq ($(shell uname -s),Darwin)
 	@rm -rf "$(APP_BUNDLE)" "$(APP_DIR)/bin/$(APP_NAME).app" $(APP_DIR)/bin/icon.iconset
 	@mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"
