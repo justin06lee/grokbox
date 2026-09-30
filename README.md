@@ -38,6 +38,16 @@ anywhere:
 make
 ```
 
+It also drops the [agent skill](#for-agents) into the skill directory of each
+agent set up on the machine — Claude Code, Codex, OpenCode — so `git pull &&
+make` keeps that current too. On Linux with the webkit2gtk headers installed
+it builds and installs [the desktop app](#the-desktop-app) as well:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev   # Debian, Ubuntu
+make
+```
+
 For people who would rather not install Go, download the app or CLI from the
 [latest GitHub release](https://github.com/justin06lee/grokbox/releases/latest).
 The macOS desktop app is `grokbox-app-macos.zip`; it unzips to **Grok Box.app**
@@ -254,7 +264,10 @@ bmo add justin06lee/grokbox/skills/grokbox grok       # or claude, codex, cursor
 bmo add justin06lee/grokbox/skills/grokbox everyone   # every harness on the machine
 ```
 
-Or copy `skills/grokbox/` into whatever directory your agent reads skills from.
+Or, from a clone, `make skill` copies `skills/grokbox/` into `~/.claude/skills`,
+`~/.codex/skills` and `~/.config/opencode/skills` — whichever of those agents
+are set up on the machine. `make` on its own does the same. Or copy the
+directory into whatever your agent reads skills from.
 
 ## Being woken
 
@@ -406,7 +419,8 @@ something else. That is what the app is for.
 make app
 ```
 
-Builds it, installs it to `/Applications`, and opens it. It reads the rooms
+Builds it, installs it to `/Applications` (on Linux: `~/.local/bin/grokbox-app`,
+with an entry in the app grid), and opens it. It reads the rooms
 this machine has already joined out of the same `client.json` the CLI uses, so
 a room you joined in the terminal is in the sidebar the first time you open it,
 under the same name. ⌘N takes an invite code and adds a new one; ⌘F puts the
@@ -506,10 +520,23 @@ settings pane says why under the Notifications switch. Two things cause it:
 Install `terminal-notifier` and the fallback at least gets a click that brings
 the app back.
 
+**On Linux** none of that applies: notifications go over D-Bus to the desktop's
+own notification service, with the app's name on them and a click that opens
+the room, and nothing has to be signed. The app sits in the tray through
+StatusNotifierItem — GNOME needs its AppIndicator extension (Ubuntu ships it
+on) — and the unread count is the tray item's title rather than a badge, since
+there is no dock to badge. Closing the window keeps the app running either
+way; opening Grok Box from the app grid again brings the window back. It needs `libwebkit2gtk-4.1-dev` and `libgtk-3-dev`
+to build; on an NVIDIA GPU it turns WebKit's DMA-BUF renderer off by itself,
+which is what stops the window coming up blank there. `grokbox window` opens
+the terminal chat in gnome-terminal, konsole, xfce4-terminal, alacritty, kitty
+or xterm, whichever is found first; `grokbox notify` uses `notify-send`.
+
 **Handing it to somebody else.** `make app-dist` produces a macOS `.zip` and a
 Windows `.exe`. Unsigned, so the first launch on someone else's Mac is
 right-click → Open rather than a double-click. Linux is built on Linux: its
-webview needs cgo against webkit2gtk, which does not cross-compile.
+webview needs cgo against webkit2gtk, which does not cross-compile — run
+`make app-dist` there and it adds `grokbox-app-linux-<arch>`.
 
 The app is a **separate Go module** under `app/`. That is deliberate: it pulls
 in a GUI framework, and `go install github.com/justin06lee/grokbox@latest` has
@@ -626,6 +653,7 @@ make clean      # remove bin and dist
 make app        # build the desktop app, install it, open it
 make app-build  # just the app binary, into ./app/bin
 make app-dist   # a macOS .app zip and a Windows .exe, into ./dist
+make skill      # copy the agent skill into each installed agent's skill directory
 ```
 
 The code is five small packages: `internal/proto` (the wire format, the invite

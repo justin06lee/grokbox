@@ -7,6 +7,11 @@
 #   make service  run it as a systemd service, surviving reboots (Linux)
 #
 #   make app      build the desktop app, install it, and open it
+#   make skill    put the agent skill where Claude Code, Codex and OpenCode read skills
+#
+# On Linux, `make` also installs the desktop app when the webkit2gtk headers
+# are there (apt install libwebkit2gtk-4.1-dev libgtk-3-dev), so one command
+# after `git pull` keeps both the CLI and the app in the launcher current.
 
 BINARY  := grokbox
 # --match 'v*' so a feature tag never becomes the version: every completed
@@ -18,19 +23,48 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 # /usr/local/bin when this machine lets us write there, ~/.local/bin otherwise.
 PREFIX ?= $(shell if [ -w /usr/local/bin ]; then echo /usr/local; else echo $(HOME)/.local; fi)
 BINDIR := $(PREFIX)/bin
+# Where the Linux launcher entry and icon go, and where agents keep skills.
+XDG_DATA_HOME   ?= $(HOME)/.local/share
+XDG_CONFIG_HOME ?= $(HOME)/.config
 
 # Command lines of the servers `make update` stopped, so it can start them again.
 RESTART := .make-restart
 
 .PHONY: all build install uninstall update service unservice test race fmt vet dist clean stop-servers start-servers check-path \
-        app app-build app-bundle app-install app-quit app-dist app-clean
+        app app-build app-bundle app-install app-quit app-dist app-clean skill
 
-all: build install check-path
+# The desktop app rides along with `make` on Linux, where installing it is a
+# binary and a .desktop file. It needs webkit2gtk to compile, so it is skipped
+# — with a word about why — on a box without the headers. macOS keeps `make`
+# to the CLI: the app there is a signed bundle in /Applications, which is a
+# bigger thing to do to a machine than copying a binary.
+#
+# Wails builds against GTK4 and webkitgtk-6.0 by default, or against GTK3 and
+# webkit2gtk-4.1 with its gtk3 tag. Whichever pair of headers this machine
+# has is the one used; GTK3 first, because it is what Tauri and most
+# distributions already have installed, and it is what has been run here.
+ifeq ($(shell uname -s),Linux)
+ifeq ($(shell pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null && echo yes),yes)
+LINUX_APP := yes
+APP_TAGS  := -tags gtk3
+else ifeq ($(shell pkg-config --exists webkitgtk-6.0 gtk4 2>/dev/null && echo yes),yes)
+LINUX_APP := yes
+endif
+endif
+
+all: build install $(if $(LINUX_APP),app-install) skill check-path
 	@echo
 	@echo "  grokbox $(VERSION) installed to $(BINDIR)/$(BINARY)"
 	@echo
 	@echo "  host a room:   grokbox serve"
 	@echo "  join one:      grokbox join <invite-code> --name <your-name>"
+ifeq ($(shell uname -s),Linux)
+ifeq ($(LINUX_APP),yes)
+	@echo "  the app:       $(APP_LABEL) is in your app grid  ($(BINDIR)/$(APP_NAME)-app)"
+else
+	@echo "  the app:       skipped — apt install libwebkit2gtk-4.1-dev libgtk-3-dev, then make again"
+endif
+endif
 	@echo
 
 build:
@@ -190,17 +224,19 @@ ifeq ($(shell uname -s),Darwin)
 	@open -a "$(APP_DEST)"
 	@echo "  opened from /Applications. It stays in the menu bar when you close the window."
 else
-	@echo "  installed to $(BINDIR)/$(APP_NAME)-app"
+	@setsid $(BINDIR)/$(APP_NAME)-app >/dev/null 2>&1 < /dev/null &
+	@echo "  opened from $(BINDIR)/$(APP_NAME)-app. It is in the app grid as $(APP_LABEL),"
+	@echo "  and stays in the tray when you close the window."
 endif
 	@echo
 
 app-build:
 	@mkdir -p $(APP_DIR)/bin
-	cd $(APP_DIR) && go build -trimpath -ldflags '$(LDFLAGS)' -o bin/$(APP_NAME) .
+	cd $(APP_DIR) && go build $(APP_TAGS) -trimpath -ldflags '$(LDFLAGS)' -o bin/$(APP_NAME) .
 
 # macOS wants a bundle, not a binary: notifications need a bundle identifier,
 # and the dock badge needs something to sit on. Everywhere else this is a no-op.
-app-bundle:
+app-bundle: app-build
 ifeq ($(shell uname -s),Darwin)
 	@rm -rf "$(APP_BUNDLE)" "$(APP_DIR)/bin/$(APP_NAME).app" $(APP_DIR)/bin/icon.iconset
 	@mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"
@@ -245,8 +281,9 @@ ifeq ($(shell uname -s),Darwin)
 else
 	@mkdir -p $(BINDIR)
 	install -m 0755 $(APP_DIR)/bin/$(APP_NAME) $(BINDIR)/$(APP_NAME)-app
-	@mkdir -p $(HOME)/.local/share/applications $(HOME)/.local/share/icons
-	@cp $(APP_DIR)/build/icon.png $(HOME)/.local/share/icons/$(APP_NAME).png
+	@mkdir -p $(XDG_DATA_HOME)/applications $(XDG_DATA_HOME)/icons/hicolor/1024x1024/apps
+	@cp $(APP_DIR)/build/icon.png $(XDG_DATA_HOME)/icons/hicolor/1024x1024/apps/$(APP_NAME).png
+	@rm -f $(XDG_DATA_HOME)/icons/$(APP_NAME).png
 	@printf '%s\n' \
 		'[Desktop Entry]' \
 		'Type=Application' \
@@ -254,8 +291,13 @@ else
 		'Comment=A chat room behind a key' \
 		'Exec=$(BINDIR)/$(APP_NAME)-app' \
 		'Icon=$(APP_NAME)' \
-		'Categories=Network;InstantMessaging;' \
-		> $(HOME)/.local/share/applications/$(APP_NAME).desktop
+		'Terminal=false' \
+		'StartupWMClass=$(APP_NAME)' \
+		'Categories=Network;InstantMessaging;Chat;' \
+		'Keywords=chat;room;grokbox;' \
+		> $(XDG_DATA_HOME)/applications/$(APP_NAME).desktop
+	@update-desktop-database $(XDG_DATA_HOME)/applications 2>/dev/null || true
+	@gtk-update-icon-cache -q -t -f $(XDG_DATA_HOME)/icons/hicolor 2>/dev/null || true
 endif
 
 app-quit:
@@ -286,6 +328,21 @@ endif
 
 app-clean:
 	rm -rf $(APP_DIR)/bin
+
+# ---------------------------------------------------------- the agent skill
+#
+# `bmo add justin06lee/grokbox/skills/grokbox everyone` does this for every
+# harness on the machine; this is the same thing for a clone, without bmo. It
+# copies into the skill directory of each agent that is set up here — Claude
+# Code, Codex, OpenCode — and says nothing about the ones that are not.
+SKILL_DIRS := $(HOME)/.claude/skills $(HOME)/.codex/skills $(XDG_CONFIG_HOME)/opencode/skills
+
+skill:
+	@for d in $(SKILL_DIRS); do \
+		[ -d "$$(dirname "$$d")" ] || continue; \
+		mkdir -p "$$d/grokbox" && cp -R skills/grokbox/. "$$d/grokbox/" \
+			&& echo "  skill installed to $$d/grokbox"; \
+	done
 
 # A portable demo, ready to double-click or share. No server or account needed.
 .PHONY: demo
