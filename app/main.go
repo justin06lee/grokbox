@@ -95,6 +95,15 @@ func main() {
 			// are the reason a notification arrives at all.
 			ApplicationShouldTerminateAfterLastWindowClosed: false,
 		},
+		Linux: application.LinuxOptions{
+			DisableQuitOnLastWindowClosed: true,
+			// The window's WM_CLASS. The .desktop entry the Makefile writes
+			// says StartupWMClass=grokbox, which is how GNOME's dock knows
+			// the window belongs to the icon it was launched from — the
+			// binary is called grokbox-app, and without this the dock would
+			// show a second, blank icon for every open window.
+			ProgramName: "grokbox",
+		},
 		// One instance, or two copies of the app fight each other for every
 		// room's name and neither stays connected.
 		SingleInstance: &application.SingleInstanceOptions{
