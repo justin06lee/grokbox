@@ -598,6 +598,11 @@ func (m *Manager) Join(invite, name string) (RoomView, error) {
 	if name, err = proto.CleanName(name); err != nil {
 		return RoomView{}, err
 	}
+	if in.Fingerprint != "" && in.Server != "" && !strings.Contains(in.Server, "://") {
+		// A pinned certificate is only ever checked over TLS, the same
+		// completion the CLI makes.
+		in.Server = "https://" + strings.TrimSpace(in.Server)
+	}
 	in.Server = withScheme(in.Server)
 
 	// Already in it: open what is there. Joining again would take a second
