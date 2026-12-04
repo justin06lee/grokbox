@@ -7,11 +7,24 @@
 package desktop
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
+
+// showTimeout bounds one notification. Every helper here is expected to
+// return in a moment (the Windows one deliberately lingers seven seconds), but
+// notify-send waiting on a D-Bus daemon that never answers would otherwise
+// hold up whatever raised it — in the CLI, the room's whole stream.
+const showTimeout = 20 * time.Second
+
+func command(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, name, args...)
+}
 
 // Notification is one thing to tell the person, in the terms every platform
 // agrees on. Anything richer belongs to the app, which has a bundle and can
@@ -32,20 +45,22 @@ func Show(n Notification) error {
 	if n.Title == "" {
 		n.Title = "grokbox"
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), showTimeout)
+	defer cancel()
 	switch runtime.GOOS {
 	case "darwin":
-		return showMac(n)
+		return showMac(ctx, n)
 	case "windows":
-		return showWindows(n)
+		return showWindows(ctx, n)
 	default:
-		return showUnix(n)
+		return showUnix(ctx, n)
 	}
 }
 
 // showMac prefers terminal-notifier when it is installed, because a
 // notification you can click to open the room is worth more than one you
 // cannot. Otherwise osascript, which every Mac has.
-func showMac(n Notification) error {
+func showMac(ctx context.Context, n Notification) error {
 	if tn, err := exec.LookPath("terminal-notifier"); err == nil {
 		args := []string{"-title", n.Title, "-subtitle", n.Subtitle, "-message", n.Body}
 		if n.Group != "" {
@@ -57,7 +72,7 @@ func showMac(n Notification) error {
 		if !n.Silent {
 			args = append(args, "-sound", "Ping")
 		}
-		return exec.Command(tn, args...).Run()
+		return command(ctx, tn, args...).Run()
 	}
 
 	sound := ""
@@ -66,18 +81,25 @@ func showMac(n Notification) error {
 	}
 	osa := fmt.Sprintf("display notification %s with title %s subtitle %s%s",
 		AppleString(n.Body), AppleString(n.Title), AppleString(n.Subtitle), sound)
-	return exec.Command("osascript", "-e", osa).Run()
+	return command(ctx, "osascript", "-e", osa).Run()
 }
 
-func showUnix(n Notification) error {
+func showUnix(ctx context.Context, n Notification) error {
 	send, err := exec.LookPath("notify-send")
 	if err != nil {
 		return err
 	}
-	return exec.Command(send, "-a", n.Title, n.Subtitle, n.Body).Run()
+	return command(ctx, send, unixArgs(n)...).Run()
 }
 
-func showWindows(n Notification) error {
+// unixArgs ends the options before the text: a summary or body that starts
+// with a dash — a name like "-u critical", a message like "--icon=…" — is
+// something somebody in the room typed, and must not be read as a flag.
+func unixArgs(n Notification) []string {
+	return []string{"-a", n.Title, "--", n.Subtitle, n.Body}
+}
+
+func showWindows(ctx context.Context, n Notification) error {
 	ps, err := exec.LookPath("powershell")
 	if err != nil {
 		return err
@@ -87,16 +109,22 @@ func showWindows(n Notification) error {
 	script := `[reflection.assembly]::LoadWithPartialName("System.Windows.Forms") > $null
 $n = New-Object System.Windows.Forms.NotifyIcon
 $n.Icon = [System.Drawing.SystemIcons]::Information
-$n.BalloonTipTitle = ` + psQuote(n.Subtitle) + `
-$n.BalloonTipText = ` + psQuote(n.Body) + `
+$n.BalloonTipTitle = $env:GROKBOX_NOTE_TITLE
+$n.BalloonTipText = $env:GROKBOX_NOTE_BODY
 $n.Visible = $true
 $n.ShowBalloonTip(6000)
 Start-Sleep -Seconds 7`
-	return exec.Command(ps, "-NoProfile", "-Command", script).Run()
+	// The words go in through the environment, never into the script. A
+	// PowerShell string literal has more closing quotes than the ASCII one —
+	// the typographic ’ ‘ ‚ ‛ end it too — so quoting text that anyone in the
+	// room could have typed is one missed character from running it.
+	cmd := command(ctx, ps, "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Env = append(os.Environ(), windowsEnv(n)...)
+	return cmd.Run()
 }
 
-func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+func windowsEnv(n Notification) []string {
+	return []string{"GROKBOX_NOTE_TITLE=" + n.Subtitle, "GROKBOX_NOTE_BODY=" + n.Body}
 }
 
 // ------------------------------------------------------------------ quoting

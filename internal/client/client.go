@@ -67,8 +67,20 @@ func New(in proto.Invite, name string) *Client {
 		Name:        name,
 		// No client-wide timeout: /v1/stream is meant to stay open. Every
 		// request that should time out carries its own context deadline.
-		HTTP: &http.Client{Transport: transportFor(in.Fingerprint)},
+		HTTP: &http.Client{Transport: transportFor(in.Fingerprint), CheckRedirect: noDowngrade},
 	}
+}
+
+// noDowngrade follows redirects the way the default client does, except off
+// HTTPS: a redirect to plain HTTP would carry the session token in the clear.
+func noDowngrade(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("the server redirected from HTTPS to plain HTTP; not following")
+	}
+	return nil
 }
 
 // transportFor pins the server's certificate when the invite named one.
@@ -90,17 +102,24 @@ func transportFor(fingerprint string) http.RoundTripper {
 	t.TLSClientConfig = &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true, // replaced by the check below, not dropped
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
-				return errors.New("the server presented no certificate")
-			}
-			if !proto.SameFingerprint(proto.Fingerprint(rawCerts[0]), fingerprint) {
-				return errors.New("the server's certificate does not match the invite — either the invite is stale, or this is not the server it names")
-			}
-			return nil
+		// VerifyConnection rather than VerifyPeerCertificate: the latter is
+		// skipped on a resumed TLS session, so the pin would hold only for as
+		// long as nobody turned session caching on.
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return checkPin(cs.PeerCertificates, fingerprint)
 		},
 	}
 	return t
+}
+
+func checkPin(certs []*x509.Certificate, fingerprint string) error {
+	if len(certs) == 0 {
+		return errors.New("the server presented no certificate")
+	}
+	if !proto.SameFingerprint(proto.Fingerprint(certs[0].Raw), fingerprint) {
+		return errors.New("the server's certificate does not match the invite — either the invite is stale, or this is not the server it names")
+	}
+	return nil
 }
 
 // Invite renders the invite this client was built from, so a member can pass
@@ -365,7 +384,7 @@ func (c *Client) Stream(ctx context.Context, fn func(proto.Message) error) error
 				continue
 			}
 			if err := fn(m); err != nil {
-				return err
+				return &callbackError{err}
 			}
 		}
 	}
@@ -381,9 +400,17 @@ var streamQuiet = 75 * time.Second
 
 var errQuiet = errors.New("the server went quiet — reconnecting")
 
+// callbackError is an error the caller's own function returned, as opposed
+// to one the connection did. Follow stops on the first and retries the second.
+type callbackError struct{ err error }
+
+func (e *callbackError) Error() string { return e.err.Error() }
+func (e *callbackError) Unwrap() error { return e.err }
+
 // Follow keeps a stream open forever: it reconnects with backoff when the
 // connection drops and re-joins if the session expires. It returns only when
-// the context ends or fn asks it to stop.
+// the context ends or fn returns an error (ErrStop, or any other), which it
+// passes back.
 func (c *Client) Follow(ctx context.Context, fn func(proto.Message) error, onNotice func(string)) error {
 	backoff := time.Second
 	for {
@@ -429,21 +456,31 @@ func (c *Client) Follow(ctx context.Context, fn func(proto.Message) error, onNot
 			}
 		}
 
+		started := time.Now()
 		err := c.Stream(ctx, fn)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		// What fn says is final. Retrying it would replay nothing — the
+		// cursor has already moved past the message — and a writer that has
+		// failed once (a full disk, a closed pipe) would fail forever while
+		// the loop reported it as a lost connection.
+		var ce *callbackError
+		if errors.As(err, &ce) {
+			return ce.err
 		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			var ae *APIError
 			if errors.As(err, &ae) && ae.Expired() {
 				c.SetToken("") // re-join on the next pass
-			} else if !isStop(err) {
-				if onNotice != nil {
-					onNotice("connection lost: " + err.Error())
-				}
-			} else {
-				return err // fn asked to stop
+			} else if onNotice != nil {
+				onNotice("connection lost: " + err.Error())
 			}
+		}
+		// A stream that held for a while was a working connection; whatever
+		// ended it is a fresh failure, not the latest of a run of them.
+		if time.Since(started) > 30*time.Second {
+			backoff = time.Second
 		}
 		if !sleep(ctx, backoff) {
 			return ctx.Err()
@@ -454,8 +491,6 @@ func (c *Client) Follow(ctx context.Context, fn func(proto.Message) error, onNot
 
 // ErrStop can be returned by a Follow callback to end the loop.
 var ErrStop = errors.New("stop following")
-
-func isStop(err error) bool { return errors.Is(err, ErrStop) }
 
 func nextBackoff(d time.Duration) time.Duration {
 	d *= 2
@@ -490,6 +525,12 @@ func (c *Client) request(ctx context.Context, method, path string, body any, aut
 	req, err := http.NewRequestWithContext(ctx, method, c.Server+path, rdr)
 	if err != nil {
 		return nil, fmt.Errorf("bad server address %q: %w", c.Server, err)
+	}
+	// The pin lives in the TLS handshake. Over plain HTTP there is none, so
+	// a pinned invite on an http:// address would quietly verify nothing and
+	// send the room key in the clear: refuse instead.
+	if c.Fingerprint != "" && req.URL.Scheme != "https" {
+		return nil, fmt.Errorf("the invite pins a certificate, but %s is not an https:// address — refusing to send the room key in the clear", c.Server)
 	}
 	req.Header.Set("User-Agent", UserAgent)
 	if body != nil {
@@ -539,7 +580,8 @@ func apiError(resp *http.Response) error {
 	if e.Error == "" {
 		e.Error = resp.Status
 	}
-	return &APIError{Code: resp.StatusCode, Msg: e.Error}
+	// Whatever the far end said ends up on somebody's terminal.
+	return &APIError{Code: resp.StatusCode, Msg: proto.StripControl(e.Error)}
 }
 
 // friendly turns a raw dial failure into something a person can act on.

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -88,7 +89,10 @@ func (r *Room) checkKey(key string) bool {
 	r.mu.Lock()
 	want := r.key
 	r.mu.Unlock()
-	return subtle.ConstantTimeCompare([]byte(key), []byte(want)) == 1
+	// Compare digests: ConstantTimeCompare returns at once on a length
+	// mismatch, which would tell a guesser how long the key is.
+	a, b := sha256.Sum256([]byte(key)), sha256.Sum256([]byte(want))
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
 }
 
 // Join admits a member and returns their session token plus the current
@@ -99,19 +103,21 @@ func (r *Room) Join(name, reclaim string) (token string, hist []proto.Message, m
 	now := time.Now().UTC()
 
 	r.mu.Lock()
-	if len(r.byToken) >= proto.MaxRoomMember {
-		r.mu.Unlock()
-		return "", nil, nil, 0, errRoomFull
-	}
 	reconnect := false
 	if old, clash := r.byName[name]; clash {
-		if reclaim == "" || old.token != reclaim {
+		if reclaim == "" || subtle.ConstantTimeCompare([]byte(old.token), []byte(reclaim)) != 1 {
 			r.mu.Unlock()
 			return "", nil, nil, 0, errNameTaken
 		}
 		delete(r.byToken, old.token)
 		delete(r.byName, name)
 		reconnect = true
+	}
+	// Checked after a reclaim has freed its old seat: a member coming back
+	// to a full room is taking their own place, not a new one.
+	if len(r.byToken) >= proto.MaxRoomMember {
+		r.mu.Unlock()
+		return "", nil, nil, 0, errRoomFull
 	}
 	s := &session{
 		// The room name rides along in the token so the HTTP layer can find
@@ -214,7 +220,10 @@ func (r *Room) post(kind, from, text string) int64 {
 	}
 	r.history = append(r.history, m)
 	if len(r.history) > r.historyN {
-		r.history = append([]proto.Message(nil), r.history[len(r.history)-r.historyN:]...)
+		// Reslice rather than copy: the next append that runs out of room
+		// reallocates and drops the old prefix, so trimming costs O(1)
+		// amortised instead of a full copy of the history on every post.
+		r.history = r.history[len(r.history)-r.historyN:]
 	}
 	close(r.updated)
 	r.updated = make(chan struct{})
@@ -328,11 +337,19 @@ func (r *Room) reapIdle(idle time.Duration) {
 func (r *Room) seed(msgs []proto.Message) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Two posts racing each other can reach the transcript out of order
+	// (the sequence number is taken under the lock, the write is not), so
+	// put them back in order and resume from the highest number seen.
+	// Resuming from whichever line happened to be last could hand out a
+	// sequence number twice, and a client cursor would skip the second.
+	sort.SliceStable(msgs, func(i, j int) bool { return msgs[i].Seq < msgs[j].Seq })
 	if len(msgs) > r.historyN {
 		msgs = msgs[len(msgs)-r.historyN:]
 	}
 	r.history = append(r.history, msgs...)
-	if n := len(r.history); n > 0 {
-		r.seq = r.history[n-1].Seq
+	for _, m := range r.history {
+		if m.Seq > r.seq {
+			r.seq = m.Seq
+		}
 	}
 }

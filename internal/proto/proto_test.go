@@ -187,3 +187,56 @@ func TestCleanHookURL(t *testing.T) {
 		}
 	}
 }
+
+func TestParseInviteRefusesAPinOverPlainHTTP(t *testing.T) {
+	fp := Fingerprint([]byte("a certificate"))
+	for _, bad := range []Invite{
+		{Server: "http://203.0.113.9:7777", Room: "lounge", Key: "k", Fingerprint: fp},
+		{Server: "ftp://203.0.113.9", Room: "lounge", Key: "k"},
+		{Server: "https://", Room: "lounge", Key: "k"},
+		{Server: "https://203.0.113.9:7777", Room: "lounge", Key: "k", Fingerprint: "not-a-fingerprint"},
+	} {
+		if _, err := ParseInvite(bad.Encode()); err == nil {
+			t.Errorf("ParseInvite accepted %+v", bad)
+		}
+	}
+	// A bare host is completed by the caller, and plain HTTP without a pin
+	// is a choice the person running the server made.
+	for _, ok := range []Invite{
+		{Server: "chat.example.com", Room: "lounge", Key: "k", Fingerprint: fp},
+		{Server: "http://192.168.1.4:7777", Room: "lounge", Key: "k"},
+	} {
+		if _, err := ParseInvite(ok.Encode()); err != nil {
+			t.Errorf("ParseInvite(%+v) = %v, want ok", ok, err)
+		}
+	}
+}
+
+func TestCleanNameRefusesInvisibleCharacters(t *testing.T) {
+	for _, bad := range []string{"alice\u200b", "\u202eecila", "al\u2066ice", "bob\ufeff", "a\u00adb"} {
+		if _, err := CleanName(bad); err == nil {
+			t.Errorf("CleanName(%q) accepted a name that can pass for another", bad)
+		}
+	}
+	// Emoji built with a zero-width joiner are ordinary names.
+	if _, err := CleanName("dev \U0001F468\u200d\U0001F4BB"); err != nil {
+		t.Errorf("CleanName refused an emoji sequence: %v", err)
+	}
+}
+
+func TestStripControlAndOneLine(t *testing.T) {
+	in := "hi\x1b]52;c;ZXZpbA==\x07 there\u009b31m\nnext\tcol\xff"
+	got := StripControl(in)
+	if strings.ContainsAny(got, "\x1b\x07\u009b") || strings.Contains(got, "\xff") {
+		t.Errorf("StripControl left a control or an invalid byte: %q", got)
+	}
+	if !strings.Contains(got, "\n") || !strings.Contains(got, "\t") {
+		t.Errorf("StripControl dropped a newline or a tab: %q", got)
+	}
+	if one := OneLine(in); strings.ContainsAny(one, "\n\t\x1b") {
+		t.Errorf("OneLine left a line break: %q", one)
+	}
+	if s := "plain text, nothing to do"; StripControl(s) != s {
+		t.Error("StripControl changed clean text")
+	}
+}

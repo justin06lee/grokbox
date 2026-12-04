@@ -94,18 +94,62 @@ func cmdWindow(ctx context.Context, args []string) error {
 // it. Everything below is best-effort by nature: there is no portable way to
 // ask for a terminal, only a list of the ones people have.
 func openWindow(argv []string, env [][2]string, home, termProg string) error {
+	if runtime.GOOS == "windows" {
+		// No shell to run a script with; the command goes straight to the
+		// terminal and what it needs to know goes with it in the environment.
+		return openWindows(argv, windowEnv(os.Environ(), env, home), termProg)
+	}
 	script, err := launcher(argv, env, home)
 	if err != nil {
 		return err
 	}
-	switch runtime.GOOS {
-	case "darwin":
-		return openMac(script, termProg)
-	case "windows":
-		return openWindows(script, argv, termProg)
-	default:
-		return openUnix(script, termProg)
+	if runtime.GOOS == "darwin" {
+		err = openMac(script, termProg)
+	} else {
+		err = openUnix(script, termProg)
 	}
+	if err != nil {
+		// Nothing will run the script, and so nothing will delete it — and
+		// it holds the room key.
+		os.Remove(script)
+	}
+	return err
+}
+
+// targetEnv is every variable that steers which room a client command joins
+// and as whom. The window is told exactly that through the invite and the
+// name, so the opener's own values for the rest must not leak in and quietly
+// win — the explicit ones override an invite's room, key or server.
+var targetEnv = []string{"GROKBOX_SERVER", "GROKBOX_ROOM", "GROKBOX_KEY", "GROKBOX_HOME"}
+
+// windowEnv is base with the window's variables set and the opener's own
+// target variables gone.
+func windowEnv(base []string, env [][2]string, home string) []string {
+	out := make([]string, 0, len(base)+len(env)+1)
+	for _, kv := range base {
+		name, _, _ := strings.Cut(kv, "=")
+		drop := false
+		for _, t := range targetEnv {
+			if strings.EqualFold(name, t) {
+				drop = true
+			}
+		}
+		for _, e := range env {
+			if strings.EqualFold(name, e[0]) {
+				drop = true
+			}
+		}
+		if !drop {
+			out = append(out, kv)
+		}
+	}
+	for _, e := range env {
+		out = append(out, e[0]+"="+e[1])
+	}
+	if home != "" {
+		out = append(out, "GROKBOX_HOME="+home)
+	}
+	return out
 }
 
 // launcher writes the command out as a shell script, so no invite code, name
@@ -116,7 +160,14 @@ func launcher(argv []string, env [][2]string, home string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	// The script holds the room key: never leave a half-written one behind.
+	ok := false
+	defer func() {
+		f.Close()
+		if !ok {
+			os.Remove(f.Name())
+		}
+	}()
 
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
@@ -133,6 +184,8 @@ func launcher(argv []string, env [][2]string, home string) (string, error) {
 		// agent opened it, so it must not inherit an agent's state directory.
 		b.WriteString("unset GROKBOX_HOME\n")
 	}
+	// Nor the agent's own choice of room: these override the invite.
+	b.WriteString("unset GROKBOX_SERVER GROKBOX_ROOM GROKBOX_KEY\n")
 	fmt.Fprintf(&b, "exec %s\n", desktop.ShellJoin(argv))
 
 	if _, err := f.WriteString(b.String()); err != nil {
@@ -141,6 +194,7 @@ func launcher(argv []string, env [][2]string, home string) (string, error) {
 	if err := os.Chmod(f.Name(), 0o700); err != nil {
 		return "", err
 	}
+	ok = true
 	return f.Name(), nil
 }
 
@@ -163,7 +217,7 @@ tell application %s
 	try
 		set bounds of front window to deskBounds
 	end try
-end tell`, desktop.AppleString(app), desktop.AppleString(script))
+end tell`, desktop.AppleString(app), desktop.AppleString(desktop.ShellQuote(script)))
 
 	cmd := exec.Command("osascript", "-e", osa)
 	out, err := cmd.CombinedOutput()
@@ -206,32 +260,35 @@ func openUnix(script, termProg string) error {
 		if err != nil {
 			continue
 		}
-		return spawn(path, t.args(script))
+		return spawn(path, t.args(script), nil)
 	}
 	return errors.New("no terminal program found — this machine has no desktop to open a window on")
 }
 
-func openWindows(script string, argv []string, termProg string) error {
-	// No shell script: Windows terminals take the command directly.
+// openWindows starts the chat in a new terminal. The invite and the name
+// travel in env, never on the command line: cmd and wt both re-read their
+// arguments with rules of their own (& | ^ for one, ; for the other), so a
+// name on the command line is a name that can run something.
+func openWindows(argv, env []string, termProg string) error {
 	if termProg == "" {
 		termProg = "wt"
 	}
 	if path, err := exec.LookPath(termProg); err == nil {
-		return spawn(path, append([]string{"--maximized"}, argv...))
+		return spawn(path, append([]string{"--maximized"}, argv...), env)
 	}
-	_ = script
-	return spawn("cmd", append([]string{"/c", "start", "", "/max"}, argv...))
+	return spawn("cmd", append([]string{"/c", "start", "", "/max"}, argv...), env)
 }
 
 // spawn starts a process and lets go of it, so the window outlives the
 // command that opened it — which is the entire point of this being separate
-// from `join`.
-func spawn(path string, args []string) error {
+// from `join`. A nil env inherits this process's own.
+func spawn(path string, args, env []string) error {
 	if setsid, err := exec.LookPath("setsid"); err == nil && runtime.GOOS != "windows" {
 		args = append([]string{path}, args...)
 		path = setsid
 	}
 	cmd := exec.Command(path, args...)
+	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("could not open %s: %w", filepath.Base(path), err)

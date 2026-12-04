@@ -53,6 +53,9 @@ func cmdNotify(ctx context.Context, args []string) error {
 	if _, err := s.cl.Resume(ctx); err != nil {
 		return joinHint(err)
 	}
+	// Following the room is not reading it: leave the cursor where the last
+	// `grokbox read` put it, and keep only the session.
+	s.keepCursor = true
 	s.save()
 
 	names := append([]string{s.cl.Name}, aliases...)
@@ -117,14 +120,15 @@ type notifier struct {
 }
 
 func (n *notifier) raise(m proto.Message) {
-	body := m.Text
+	from := proto.OneLine(m.From)
+	body := proto.OneLine(m.Text)
 	if m.Kind == proto.KindAction {
-		body = m.From + " " + m.Text
+		body = from + " " + body
 	}
 	if len([]rune(body)) > 200 {
 		body = string([]rune(body)[:197]) + "…"
 	}
-	line := fmt.Sprintf("%s in %s: %s", m.From, n.room, body)
+	line := fmt.Sprintf("%s in %s: %s", from, n.room, body)
 
 	if n.printOnly {
 		fmt.Println(line)
@@ -132,7 +136,7 @@ func (n *notifier) raise(m proto.Message) {
 	}
 	note := desktop.Notification{
 		Title:    "grokbox",
-		Subtitle: m.From + " in " + n.room,
+		Subtitle: from + " in " + n.room,
 		Body:     body,
 		Group:    "grokbox-" + n.room,
 		Silent:   n.silent,

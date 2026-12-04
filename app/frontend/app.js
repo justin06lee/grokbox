@@ -134,6 +134,13 @@ function showNext() {
 
 Events.On("grokbox:message", (e) => {
   const { room, message } = e.data || {};
+  if (!message) return;
+  // A room being opened has its backlog in flight: hold what arrives until
+  // the backlog is drawn, or it lands in the room being left and is lost.
+  if (opening && room === opening.id) {
+    opening.early.push(message);
+    return;
+  }
   if (room !== activeId) return;
   const stick = nearBottom();
   addMessage(message);
@@ -239,19 +246,31 @@ function renderMe() {
 
 // -------------------------------------------------------------------- room
 
+// opening is the room whose Open is in flight, and the messages that arrived
+// for it meanwhile. Only the latest click counts: an earlier Open answering
+// last must not put its room on screen over the one asked for after it.
+let opening = null;
+
 async function openRoom(id) {
+  const mine = { id, early: [] };
+  opening = mine;
   try {
     const view = await call("Open", id);
+    if (opening !== mine) return;
+    opening = null;
     activeId = id;
     current = view;
     showEmpty(false);
     renderRooms();
     renderHeader(view);
     renderStream(view.history || []);
+    for (const m of mine.early) addMessage(m);
+    if (mine.early.length) scrollToEnd();
     if (paneOpen) await loadPane();
     else renderPane();
     el.input.focus();
   } catch (err) {
+    if (opening === mine) opening = null;
     toast(String(err));
   }
 }
@@ -628,8 +647,16 @@ document.addEventListener("mousedown", (e) => {
 
 // ------------------------------------------------------------------ stream
 
+// drawn is every message on screen, by seq and time: a message filed in Go
+// between the backlog being read and its event reaching here arrives both
+// ways, and must be drawn once. Time is in the key as well as seq so that a
+// server that starts counting again is not mistaken for a repeat.
+let drawn = new Set();
+const drawnKey = (m) => (m.seq ? `${m.seq} ${m.time}` : null);
+
 function renderStream(history) {
   el.stream.replaceChildren();
+  drawn = new Set();
   group = { from: null, at: 0, day: "" };
   for (const m of history) addMessage(m);
   scrollToEnd();
@@ -639,6 +666,11 @@ function renderStream(history) {
 // same person said it a moment ago — the thing that makes a transcript read
 // like a conversation instead of a log.
 function addMessage(m) {
+  const key = drawnKey(m);
+  if (key) {
+    if (drawn.has(key)) return;
+    drawn.add(key);
+  }
   const when = new Date(m.time);
   const day = when.toDateString();
 
@@ -855,9 +887,10 @@ document.addEventListener("keydown", (e) => {
   }
   if (askClose) {
     // While a question is up it is the only thing the keyboard talks to.
+    // Enter answers with the focused button: Enter on Cancel must not leave.
     if (e.key === "Enter") {
       e.preventDefault();
-      askClose(true);
+      askClose(document.activeElement !== el.askNo);
     }
     return;
   }

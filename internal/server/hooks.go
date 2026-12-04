@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/justin06lee/grokbox/internal/proto"
 )
@@ -79,6 +83,27 @@ func (h *hook) wire() proto.Hook {
 	}
 }
 
+// wireFor is what one member is shown of a hook. Only its owner sees the
+// whole address: plenty of webhooks carry their secret in the path or the
+// query — the ID in a Cursor automation URL, the token in a Slack or Discord
+// one — and anybody else in the room is only told which host is called.
+func (h *hook) wireFor(viewer string) proto.Hook {
+	out := h.wire()
+	if !strings.EqualFold(h.name, viewer) {
+		out.URL = redactURL(h.url)
+	}
+	return out
+}
+
+// redactURL cuts an address down to its scheme and host.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 // matches reports whether a message should wake this hook. A hook never wakes
 // on its owner's own words: an agent that answered itself would never stop.
 func (h *hook) matches(m proto.Message) bool {
@@ -102,6 +127,11 @@ type hooks struct {
 
 	mu     sync.Mutex
 	byRoom map[string][]*hook
+
+	// persistMu is held from taking the snapshot to writing it, so two
+	// changes saved at once cannot land in the wrong order and leave the
+	// file holding the older of them.
+	persistMu sync.Mutex
 }
 
 func newHooks(ctx context.Context, cooldown time.Duration, allowPrivate bool, st *store, logf func(string, ...any)) *hooks {
@@ -145,6 +175,12 @@ func hookClient(allowPrivate bool) *http.Client {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = d.DialContext
+	if !allowPrivate {
+		// Through a proxy the dial check would see only the proxy's
+		// address, and the proxy would resolve and connect to whatever the
+		// URL names — private or not. The check has to see the real target.
+		tr.Proxy = nil
+	}
 	return &http.Client{
 		Transport: tr,
 		Timeout:   hookTimeout,
@@ -242,13 +278,14 @@ func (h *hooks) remove(room, id, by string) error {
 	return nil
 }
 
-// list reports a room's hooks, without their keys.
-func (h *hooks) list(room string) []proto.Hook {
+// list reports a room's hooks as viewer may see them: never with their keys,
+// and with the full address only on viewer's own.
+func (h *hooks) list(room, viewer string) []proto.Hook {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out := make([]proto.Hook, 0, len(h.byRoom[room]))
 	for _, hk := range h.byRoom[room] {
-		out = append(out, hk.wire())
+		out = append(out, hk.wireFor(viewer))
 	}
 	return out
 }
@@ -451,11 +488,11 @@ func worthRetrying(err error) bool {
 	return true // a transport error: the connection, not the answer
 }
 
-func (h *hooks) attempt(url, key string, body []byte) error {
+func (h *hooks) attempt(rawURL, key string, body []byte) error {
 	ctx, cancel := context.WithTimeout(h.ctx, hookTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -467,15 +504,37 @@ func (h *hooks) attempt(url, key string, body []byte) error {
 
 	resp, err := h.http.Do(req)
 	if err != nil {
+		// The transport's error spells out the whole URL, and the path or
+		// query of a webhook is often its secret. This error goes to the
+		// server log, so name only the host.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return fmt.Errorf("calling %s: %w", redactURL(rawURL), ue.Err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		buf := make([]byte, 200)
-		n, _ := resp.Body.Read(buf)
-		return &httpStatus{code: resp.StatusCode, body: strings.TrimSpace(string(buf[:n]))}
+		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		return &httpStatus{code: resp.StatusCode, body: printable(buf)}
 	}
 	return nil
+}
+
+// printable makes a far end's answer safe to put in a log line or an error:
+// valid UTF-8, one line, no control characters.
+func printable(b []byte) string {
+	s := strings.ToValidUTF8(string(b), "")
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(s)
 }
 
 // hookBody renders what the woken agent is handed. It says who was called,
@@ -483,26 +542,56 @@ func (h *hooks) attempt(url, key string, body []byte) error {
 // without reading anything else, and enough to know it is worth reading the
 // room when it is not.
 func hookBody(name, room string, msgs []proto.Message) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "grokbox: you were mentioned in room %q, as %q.\n\n", room, name)
-	for _, m := range msgs {
-		line := m.Text
+	head := fmt.Sprintf("grokbox: you were mentioned in room %q, as %q.\n\n", room, name)
+	const foot = "\nYou are already a member of this room. Read what you have missed with\n" +
+		"`grokbox read --json`, and answer with `grokbox send --text \"...\"`.\n" +
+		"If nothing here needs you, say nothing and stop — an empty room is fine.\n"
+
+	lines := make([]string, len(msgs))
+	for i, m := range msgs {
 		if m.Kind == proto.KindAction {
-			line = "* " + m.From + " " + m.Text
-			fmt.Fprintf(&b, "[%s] %s\n", m.Time.Format("15:04:05"), line)
+			lines[i] = fmt.Sprintf("[%s] * %s %s\n", m.Time.Format("15:04:05"), m.From, m.Text)
 			continue
 		}
-		fmt.Fprintf(&b, "[%s] %s: %s\n", m.Time.Format("15:04:05"), m.From, line)
+		lines[i] = fmt.Sprintf("[%s] %s: %s\n", m.Time.Format("15:04:05"), m.From, m.Text)
 	}
-	b.WriteString("\nYou are already a member of this room. Read what you have missed with\n")
-	b.WriteString("`grokbox read --json`, and answer with `grokbox send --text \"...\"`.\n")
-	b.WriteString("If nothing here needs you, say nothing and stop — an empty room is fine.\n")
 
-	out := b.String()
-	if len(out) > hookBodyMax {
-		out = out[:hookBodyMax-3] + "..."
+	// Over the cap, give up the oldest lines first. Cutting the end instead
+	// would lose the newest mention — usually the reason for the call — and
+	// the instructions after it. A single line too long on its own is cut
+	// short, on a character boundary.
+	left := hookBodyMax - len(head) - len(foot)
+	first := len(lines)
+	for first > 0 && len(lines[first-1]) <= left {
+		first--
+		left -= len(lines[first])
 	}
-	return out
+	var b strings.Builder
+	b.WriteString(head)
+	if first == len(lines) && first > 0 {
+		b.WriteString(truncate(lines[first-1], left-1) + "\n")
+	}
+	for _, l := range lines[first:] {
+		b.WriteString(l)
+	}
+	b.WriteString(foot)
+	return b.String()
+}
+
+// truncate shortens s to at most max bytes, ending in "..." when it had to,
+// without splitting a character.
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	if max < 3 {
+		return ""
+	}
+	cut := max - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // ------------------------------------------------------------- persistence
@@ -537,6 +626,9 @@ func (h *hooks) persist() {
 	if h.store == nil {
 		return
 	}
+	h.persistMu.Lock()
+	defer h.persistMu.Unlock()
+
 	h.mu.Lock()
 	recs := make([]hookRecord, 0, 8)
 	for room, list := range h.byRoom {

@@ -90,7 +90,19 @@ type Server struct {
 
 	mu    sync.RWMutex
 	rooms map[string]*Room
+
+	// persistMu is held from snapshotting the room list to writing it, so a
+	// slower save of an older list cannot land after a newer one.
+	persistMu sync.Mutex
 }
+
+// maxOpenRooms caps how many rooms --open lets joiners create. Creating one
+// takes no key at all, so without a cap anybody could grow the server's
+// memory and its rooms.json without bound.
+const maxOpenRooms = 1000
+
+// errTooManyRooms is what a joiner hears when --open has reached the cap.
+var errTooManyRooms = errors.New("this server is not taking any more new rooms")
 
 // New builds a server, restoring rooms and transcripts from the store if one
 // is configured.
@@ -114,11 +126,28 @@ func New(cfg Config) (*Server, error) {
 	if err := s.setupTLS(); err != nil {
 		return nil, err
 	}
+	if err := s.load(); err != nil {
+		// Release the transcripts opened and the hook goroutines' context
+		// before giving up, so a caller that retries does not leak them.
+		s.Close()
+		return nil, err
+	}
+	if s.store != nil {
+		if err := s.store.saveServerInfo(serverInfo{BaseURL: s.BaseURL(), Fingerprint: s.fingerprint}); err != nil {
+			cfg.Logf("warn  cannot record the server address: %v", err)
+		}
+	}
+	return s, nil
+}
 
+// load opens the store, restores hooks and rooms, and creates the rooms the
+// configuration asks for.
+func (s *Server) load() error {
+	cfg := s.cfg
 	if cfg.StoreDir != "" {
 		st, err := openStore(cfg.StoreDir)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		s.store = st
 	}
@@ -128,8 +157,7 @@ func New(cfg Config) (*Server, error) {
 		s.hookStop = stop
 		s.hooks = newHooks(hookCtx, cfg.HookCooldown, cfg.HookPrivate, s.store, cfg.Logf)
 		if err := s.hooks.load(); err != nil {
-			stop()
-			return nil, err
+			return err
 		}
 	}
 
@@ -138,18 +166,21 @@ func New(cfg Config) (*Server, error) {
 	if s.store != nil {
 		recs, err := s.store.loadRooms()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, rec := range recs {
 			keys[rec.Name] = rec.Key
 		}
 	}
 
-	specs := cfg.Rooms
+	// A copy: appending to cfg.Rooms could write into the caller's array.
+	specs := append([]RoomSpec(nil), cfg.Rooms...)
 	for name := range keys {
 		found := false
 		for _, sp := range specs {
-			if sp.Name == name {
+			// Compare cleaned names: --room Lounge is the stored "lounge",
+			// not a second room to build and throw away.
+			if clean, err := proto.CleanRoom(sp.Name); err == nil && clean == name {
 				found = true
 			}
 		}
@@ -161,7 +192,7 @@ func New(cfg Config) (*Server, error) {
 	for _, sp := range specs {
 		name, err := proto.CleanRoom(sp.Name)
 		if err != nil {
-			return nil, fmt.Errorf("room %q: %w", sp.Name, err)
+			return fmt.Errorf("room %q: %w", sp.Name, err)
 		}
 		key := sp.Key
 		if key == "" {
@@ -171,21 +202,13 @@ func New(cfg Config) (*Server, error) {
 			key = proto.NewKey()
 		}
 		if len(key) > proto.MaxKeyLen {
-			return nil, fmt.Errorf("room %q: key is longer than %d characters", name, proto.MaxKeyLen)
+			return fmt.Errorf("room %q: key is longer than %d characters", name, proto.MaxKeyLen)
 		}
 		s.rooms[name] = s.newRoom(name, key)
 		keys[name] = key
 	}
 
-	if err := s.persistRooms(); err != nil {
-		return nil, err
-	}
-	if s.store != nil {
-		if err := s.store.saveServerInfo(serverInfo{BaseURL: s.BaseURL(), Fingerprint: s.fingerprint}); err != nil {
-			cfg.Logf("warn  cannot record the server address: %v", err)
-		}
-	}
-	return s, nil
+	return s.persistRooms()
 }
 
 // StoredInvites rebuilds the invite for every room in a server's store,
@@ -233,6 +256,9 @@ func (s *Server) persistRooms() error {
 	if s.store == nil {
 		return nil
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
 	s.mu.RLock()
 	recs := make([]roomRecord, 0, len(s.rooms))
 	for name, r := range s.rooms {
@@ -366,16 +392,28 @@ func (s *Server) Handler() http.Handler {
 
 // Run serves until the context is cancelled, then shuts down gracefully.
 func (s *Server) Run(ctx context.Context) error {
+	// Requests run under their own context, cancelled the moment shutdown
+	// begins: streams and long polls never go idle, so Shutdown would
+	// otherwise wait out its whole grace period for them and then leave
+	// them running.
+	reqCtx, endRequests := context.WithCancel(context.Background())
+	defer endRequests()
+
 	srv := &http.Server{
 		Addr:              s.cfg.Addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		// No WriteTimeout: /v1/stream is a long-lived response by design.
+		// Handlers set their own read and write deadlines instead.
 		IdleTimeout: 2 * time.Minute,
 		ErrorLog:    log.New(discard{}, "", 0),
+		BaseContext: func(net.Listener) context.Context { return reqCtx },
 	}
 
-	go s.janitor(ctx)
+	// The janitor stops with Run, including when the listener fails.
+	janitorCtx, stopJanitor := context.WithCancel(ctx)
+	defer stopJanitor()
+	go s.janitor(janitorCtx)
 
 	errc := make(chan error, 1)
 	go func() {
@@ -394,9 +432,12 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		return err
 	case <-ctx.Done():
+		endRequests()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			_ = srv.Close()
+		}
 		s.Close()
 		return nil
 	}
@@ -476,7 +517,14 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, errBadKey.Error())
 			return
 		}
-		rm = s.createRoom(room, req.Key)
+		if len(req.Key) > proto.MaxKeyLen {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("a room key is at most %d characters", proto.MaxKeyLen))
+			return
+		}
+		if rm, err = s.createRoom(room, req.Key); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 	}
 	if !rm.checkKey(req.Key) {
 		writeErr(w, http.StatusForbidden, errBadKey.Error())
@@ -509,11 +557,15 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 
 // createRoom adds a room on demand in --open mode, without clobbering a room
 // another request created first.
-func (s *Server) createRoom(name, key string) *Room {
+func (s *Server) createRoom(name, key string) (*Room, error) {
 	s.mu.Lock()
 	if existing := s.rooms[name]; existing != nil {
 		s.mu.Unlock()
-		return existing
+		return existing, nil
+	}
+	if len(s.rooms) >= maxOpenRooms {
+		s.mu.Unlock()
+		return nil, errTooManyRooms
 	}
 	rm := s.newRoom(name, key)
 	s.rooms[name] = rm
@@ -523,7 +575,7 @@ func (s *Server) createRoom(name, key string) *Room {
 	if err := s.persistRooms(); err != nil {
 		s.cfg.Logf("warn  cannot persist rooms: %v", err)
 	}
-	return rm
+	return rm, nil
 }
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -573,9 +625,13 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	since := intParam(r, "since", 0)
-	wait := time.Duration(intParam(r, "wait", 0)) * time.Second
-	if wait > 60*time.Second {
-		wait = 60 * time.Second
+	// Clamp the seconds before converting: a huge ?wait= would overflow the
+	// Duration and come out negative.
+	wait := time.Duration(min(intParam(r, "wait", 0), 60)) * time.Second
+	// The session is only touched when the request arrives, so a wait as
+	// long as --idle would see the member reaped while they are waiting.
+	if limit := s.cfg.Idle / 2; wait > limit {
+		wait = max(limit, time.Second)
 	}
 
 	var msgs []proto.Message
@@ -585,10 +641,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	} else {
 		msgs, seq = rm.Since(since)
 	}
+	members := rm.Members()
+	s.markBots(rm.Name(), members)
 	writeJSON(w, http.StatusOK, proto.MessagesResponse{
 		Messages: msgs,
 		Seq:      seq,
-		Members:  rm.Members(),
+		Members:  members,
 	})
 }
 
@@ -615,6 +673,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	since := intParam(r, "since", 0)
+	// An EventSource that reconnects by itself says where it got to here,
+	// not in the URL it was first opened with; going by the URL alone would
+	// replay everything it already showed.
+	if last, err := strconv.ParseInt(strings.TrimSpace(r.Header.Get("Last-Event-ID")), 10, 64); err == nil && last > since {
+		since = last
+	}
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -624,14 +688,21 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	rc := http.NewResponseController(w)
+	// A reader that stops reading must not pin this goroutine forever: every
+	// write has to get through within streamWriteTimeout.
+	_ = rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
 	fmt.Fprintf(w, ": grokbox stream\nretry: 2000\n\n")
 	_ = rc.Flush()
 
+	// Ping, and so touch the session, often enough that the janitor never
+	// reaps a member who is listening, however short --idle is.
+	every := min(20*time.Second, max(s.cfg.Idle/3, time.Second))
 	for {
-		msgs, _ := rm.Wait(r.Context(), since, 20*time.Second)
+		msgs, _ := rm.Wait(r.Context(), since, every)
 		if r.Context().Err() != nil {
 			return
 		}
+		_ = rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
 		if rm.touch(token) == nil {
 			fmt.Fprintf(w, "event: bye\ndata: {\"error\":\"session ended\"}\n\n")
 			_ = rc.Flush()
@@ -658,6 +729,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// streamWriteTimeout bounds how long one write to a stream may block.
+const streamWriteTimeout = 30 * time.Second
+
 // ---------------------------------------------------------------- hooks
 
 // hookAuth resolves a request to a room and the name of whoever sent it, and
@@ -680,11 +754,11 @@ func (s *Server) hookAuth(w http.ResponseWriter, r *http.Request) (*Room, string
 }
 
 func (s *Server) handleHookList(w http.ResponseWriter, r *http.Request) {
-	rm, _, ok := s.hookAuth(w, r)
+	rm, name, ok := s.hookAuth(w, r)
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, proto.HooksResponse{Hooks: s.hooks.list(rm.Name())})
+	writeJSON(w, http.StatusOK, proto.HooksResponse{Hooks: s.hooks.list(rm.Name(), name)})
 }
 
 func (s *Server) handleHookAdd(w http.ResponseWriter, r *http.Request) {
@@ -813,6 +887,10 @@ func (s *Server) auth(w http.ResponseWriter, r *http.Request) (*Room, string, bo
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	defer r.Body.Close()
+	// The server has no ReadTimeout (it would cut streams off), so bound the
+	// body here: a client trickling a byte a minute would otherwise hold a
+	// goroutine and a connection for as long as it liked.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyTimeout))
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
@@ -821,6 +899,9 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
+
+// bodyTimeout is how long a client has to deliver a request body.
+const bodyTimeout = 30 * time.Second
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")

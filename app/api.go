@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 
@@ -82,6 +84,9 @@ func (a *API) Copy(text string) error {
 // SetAvatar dresses a room: one of the eight shapes and one of the eleven
 // colours. Empty for both puts it back to the pair derived from its name.
 func (a *API) SetAvatar(id, shape, color string) error {
+	if err := checkLook(shape, color); err != nil {
+		return err
+	}
 	return a.m.editRoom(id, func(p *RoomPrefs) {
 		p.Shape, p.Color = shape, color
 		p.Photo = "" // Reset must also clear an uploaded picture.
@@ -91,9 +96,9 @@ func (a *API) SetAvatar(id, shape, color string) error {
 // SetNickname is what to call a room on this machine — the way out when two
 // people both call their room "lounge". Empty restores the real name.
 func (a *API) SetNickname(id, nickname string) error {
-	nickname = strings.TrimSpace(nickname)
-	if len([]rune(nickname)) > 40 {
-		return errors.New("that name is too long")
+	nickname, err := checkNickname(nickname)
+	if err != nil {
+		return err
 	}
 	return a.m.editRoom(id, func(p *RoomPrefs) { p.Nickname = nickname })
 }
@@ -117,6 +122,9 @@ func (a *API) PickPhoto(id string) error {
 	if a.app == nil {
 		return errors.New("no window to hang the dialog on")
 	}
+	if id != "" && a.m.find(id) == nil {
+		return errors.New("no such room")
+	}
 	path, err := a.app.Dialog.OpenFile().
 		SetTitle("Pick a picture").
 		CanChooseFiles(true).
@@ -126,13 +134,15 @@ func (a *API) PickPhoto(id string) error {
 		return nil // a cancelled dialog is not a failure
 	}
 	if id == "" {
-		name, err := adoptPhoto(path, "profile")
+		// Not "profile": a PNG upload would land on profile.png, the name
+		// the GitHub picture is fetched to, and be replaced at next launch.
+		name, err := adoptPhoto(path, "profile-upload")
 		if err != nil {
 			return err
 		}
 		return a.m.setProfilePhoto(name)
 	}
-	name, err := adoptPhoto(path, "room-"+safeName(id))
+	name, err := adoptPhoto(path, roomPhotoName(id))
 	if err != nil {
 		return err
 	}
@@ -149,6 +159,9 @@ func (a *API) Profile() ProfileView { return a.m.profileView() }
 // SetProfileAvatar dresses you the way SetAvatar dresses a room, and drops
 // any picture, since only one of the two can be showing.
 func (a *API) SetProfileAvatar(shape, color string) error {
+	if err := checkLook(shape, color); err != nil {
+		return err
+	}
 	return a.m.editProfile(func(p *ProfilePrefs) {
 		p.Shape, p.Color = shape, color
 		if shape != "" || color != "" {
@@ -166,6 +179,21 @@ func (a *API) SetGitHub(login string) error {
 // ClearProfile restores the bot shape and colour derived from your name.
 func (a *API) ClearProfile() error {
 	return a.m.editProfile(func(p *ProfilePrefs) { *p = ProfilePrefs{} })
+}
+
+// roomPhotoName is the file a room's uploaded picture is kept in. safeName
+// alone folds every punctuation mark to "-", so rooms on a.b and a-b would
+// share one file and each upload would repaint the other room; the hash of
+// the real id keeps them apart.
+func roomPhotoName(id string) string {
+	// The server part comes from an invite and may be any length; a file
+	// name may not, so the readable part is cut short.
+	sum := sha256.Sum256([]byte(id))
+	readable := safeName(id)
+	if len(readable) > 80 {
+		readable = readable[len(readable)-80:]
+	}
+	return "room-" + readable + "-" + hex.EncodeToString(sum[:4])
 }
 
 // safeName turns a room id into something that can be a file name.
