@@ -62,7 +62,7 @@ ifeq ($(shell uname -s),Linux)
 ifeq ($(LINUX_APP),yes)
 	@echo "  the app:       $(APP_LABEL) is in your app grid  ($(BINDIR)/$(APP_NAME)-app)"
 else
-	@echo "  the app:       skipped — apt install libwebkit2gtk-4.1-dev libgtk-3-dev, then make again"
+	@echo "  the app:       skipped — sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev, then make again"
 endif
 endif
 	@echo
@@ -83,11 +83,16 @@ uninstall:
 update: stop-servers uninstall build install start-servers check-path
 	@echo "  grokbox $(VERSION) is live"
 
+# Only this user's servers: one run by systemd (make service) belongs to
+# another user, could not be stopped from here, and must not be started a
+# second time as this one. Each is waited for, so the restarted server finds
+# its port free.
 stop-servers:
-	@ps -axo pid=,args= 2>/dev/null | sed 's/^ *//' | grep '[g]rokbox serve' > $(RESTART) || true
+	@ps -U "$$(id -u)" -o pid=,args= 2>/dev/null | sed 's/^ *//' | grep '[g]rokbox serve' > $(RESTART) || true
 	@while read -r pid args; do \
 		echo "  stopping server $$pid"; \
-		kill "$$pid" 2>/dev/null || true; \
+		kill "$$pid" 2>/dev/null || continue; \
+		for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$$pid" 2>/dev/null || break; sleep 0.5; done; \
 	done < $(RESTART)
 
 start-servers:
@@ -100,12 +105,19 @@ start-servers:
 # A server on a VM has to outlive the ssh session that started it, and come
 # back after a reboot. Kept out of `make` on purpose: installing a service that
 # starts itself is a bigger thing to do to a machine than copying a binary.
-service: install
+#
+# The service binary always goes to /usr/local/bin, wherever `make install`
+# put yours: the unit runs with ProtectHome, so a binary under ~/.local/bin is
+# one it cannot see, and sudo's PATH does not reach there either.
+SERVICE_BIN := /usr/local/bin/$(BINARY)
+
+service: build
 	@if [ "$$(uname -s)" != "Linux" ]; then \
 		echo "  make service installs a systemd unit, and this machine is not Linux."; \
 		echo "  Run grokbox serve under whatever supervises processes here."; \
 		exit 1; \
 	fi
+	sudo install -m 0755 bin/$(BINARY) $(SERVICE_BIN)
 	@printf '%s\n' \
 		'[Unit]' \
 		'Description=grokbox — a chat room behind a key' \
@@ -113,7 +125,7 @@ service: install
 		'Wants=network-online.target' \
 		'' \
 		'[Service]' \
-		'ExecStart=$(BINDIR)/$(BINARY) serve' \
+		'ExecStart=$(SERVICE_BIN) serve' \
 		'Environment=GROKBOX_HOME=/var/lib/grokbox' \
 		'EnvironmentFile=-/etc/grokbox.env' \
 		'Restart=on-failure' \
@@ -142,14 +154,20 @@ unservice:
 	-sudo rm -f /etc/systemd/system/grokbox.service
 	-sudo systemctl daemon-reload
 
+# The installed binary has to run; not being on PATH yet is a warning, not a
+# failed build — it is the usual state of ~/.local/bin on a fresh machine.
 check-path:
+	@$(BINDIR)/$(BINARY) version >/dev/null
 	@case ":$$PATH:" in \
-		*":$(BINDIR):"*) ;; \
+		*":$(BINDIR):"*) \
+		   found="$$(command -v $(BINARY) 2>/dev/null)"; \
+		   if [ -n "$$found" ] && [ "$$found" != "$(BINDIR)/$(BINARY)" ]; then \
+		     echo; echo "  warning: $$found comes before $(BINDIR)/$(BINARY) on your PATH."; echo; \
+		   fi ;; \
 		*) echo; echo "  warning: $(BINDIR) is not on your PATH."; \
 		   echo "  add this to your shell profile:"; \
 		   echo "      export PATH=\"$(BINDIR):\$$PATH\""; echo ;; \
 	esac
-	@command -v $(BINARY) >/dev/null 2>&1 && $(BINARY) version >/dev/null
 
 test:
 	go test ./...
@@ -231,6 +249,13 @@ endif
 	@echo
 
 app-build:
+ifeq ($(shell uname -s),Linux)
+ifneq ($(LINUX_APP),yes)
+	@echo "  the desktop app needs the webkit2gtk headers to build on Linux:"
+	@echo "      sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev"
+	@exit 1
+endif
+endif
 	@mkdir -p $(APP_DIR)/bin
 	cd $(APP_DIR) && go build $(APP_TAGS) -trimpath -ldflags '$(LDFLAGS)' -o bin/$(APP_NAME) .
 
@@ -300,12 +325,15 @@ else
 	@gtk-update-icon-cache -q -t -f $(XDG_DATA_HOME)/icons/hicolor 2>/dev/null || true
 endif
 
+# The bracket in each pattern keeps pkill from matching the shell make runs it
+# in, whose own command line holds the pattern: without it, pkill kills that
+# shell and the target fails with "Terminated".
 app-quit:
 ifeq ($(shell uname -s),Darwin)
 	@osascript -e 'quit app "$(APP_LABEL)"' 2>/dev/null || true
-	@pkill -f "Contents/MacOS/$(APP_NAME)" 2>/dev/null || true
+	@pkill -f 'Contents/MacO[S]/$(APP_NAME)( |$$)' 2>/dev/null || true
 else
-	@pkill -f "$(APP_NAME)-app" 2>/dev/null || true
+	@pkill -f '(^|/)$(APP_NAME)-ap[p]( |$$)' 2>/dev/null || true
 endif
 
 # Windows cross-compiles from anywhere because its webview binding is pure Go.
@@ -347,6 +375,7 @@ skill:
 # A portable demo, ready to double-click or share. No server or account needed.
 .PHONY: demo
 demo:
+	@command -v bun >/dev/null 2>&1 || { echo "  make demo needs bun: https://bun.sh"; exit 1; }
 	VERSION=$(VERSION) bun run app/demo-build.ts
 
 # Build a separate native presentation without replacing the installed app.
