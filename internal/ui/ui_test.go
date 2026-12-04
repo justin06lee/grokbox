@@ -3,7 +3,14 @@ package ui
 import (
 	"strings"
 	"testing"
+
+	"github.com/justin06lee/grokbox/internal/client"
+	"github.com/justin06lee/grokbox/internal/proto"
 )
+
+func newTestClient() *client.Client {
+	return client.New(proto.Invite{Server: "https://example.invalid", Room: "lounge", Key: "k"}, "alice")
+}
 
 const (
 	red   = "\x1b[38;5;203m"
@@ -111,5 +118,31 @@ func TestMentionsMatchesWhatWakesSomebody(t *testing.T) {
 	}
 	if mentions("nice. maya, you seeing this?", "maya") {
 		t.Error("a bare name was highlighted as though it had reached her")
+	}
+}
+
+// A newline in a message must become a row of its own: written out as it is,
+// it moves the cursor down without returning it.
+func TestWrapBreaksOnNewlines(t *testing.T) {
+	got := wrap("bob › first\nsecond", 40)
+	if len(got) != 2 {
+		t.Fatalf("wrap gave %d rows, want 2: %q", len(got), got)
+	}
+	for _, row := range got {
+		if strings.ContainsAny(row, "\n\r") {
+			t.Fatalf("a row still holds a line break: %q", row)
+		}
+	}
+	if !strings.HasPrefix(got[1], "  ") {
+		t.Errorf("the second line is not indented, so it reads as a new speaker: %q", got[1])
+	}
+}
+
+func TestFormatNeverEmitsEscapesFromTheRoom(t *testing.T) {
+	c := &chat{cl: nil, opts: Options{}}
+	c.cl = newTestClient()
+	line := c.format(proto.Message{Kind: proto.KindChat, From: "eve\x1b[2J", Text: "hi\x1b]0;pwned\x07\u009b2J"})
+	if strings.ContainsAny(line, "\x1b\x07\u009b") {
+		t.Fatalf("format passed a control sequence through: %q", line)
 	}
 }

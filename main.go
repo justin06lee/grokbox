@@ -190,6 +190,10 @@ type session struct {
 	prof    *client.Profile
 	noSave  bool
 	resumed bool
+	// keepCursor saves the session token but leaves the read cursor on disk
+	// alone, for a command that follows the room without reading it for
+	// anybody — the notifier — and must not make the next read skip lines.
+	keepCursor bool
 }
 
 // resolve turns flags, environment and saved profiles into a client.
@@ -211,7 +215,8 @@ func (t *targetFlags) resolve(needName bool) (*session, error) {
 	case t.server != "" && t.room != "" && t.key != "":
 		inv = proto.Invite{Server: t.server, Room: t.room, Key: t.key}
 	default:
-		prof = cfg.Latest(t.room)
+		// Saved rooms are stored by their cleaned name, so look for that.
+		prof = cfg.Latest(strings.ToLower(strings.TrimSpace(t.room)))
 		if prof == nil {
 			return nil, errors.New("no invite code given and no saved room — run: grokbox join <invite-code> --name <your-name>")
 		}
@@ -227,6 +232,10 @@ func (t *targetFlags) resolve(needName bool) (*session, error) {
 	}
 	if t.key != "" {
 		inv.Key = t.key
+	}
+	if inv.Fingerprint != "" && inv.Server != "" && !strings.Contains(inv.Server, "://") {
+		// A pinned certificate is only ever checked over TLS.
+		inv.Server = "https://" + inv.Server
 	}
 	inv.Server = withScheme(inv.Server)
 
@@ -275,7 +284,23 @@ func (s *session) save() {
 	if s.noSave {
 		return
 	}
+	// Read the file again rather than writing back the copy loaded at start:
+	// a long-running command (a chat window, the notifier) would otherwise
+	// put back every other room's cursor and token as they were when it
+	// began, undoing whatever other commands on this machine did since.
+	if cfg, err := client.LoadConfig(); err == nil {
+		s.cfg = cfg
+	}
 	inv := s.cl.Invite()
+	seq := s.cl.Seq()
+	if s.keepCursor {
+		for _, p := range s.cfg.Profiles {
+			if p.Server == strings.TrimRight(inv.Server, "/") && p.Room == inv.Room {
+				seq = p.Seq
+				break
+			}
+		}
+	}
 	s.cfg.Remember(client.Profile{
 		Server:      inv.Server,
 		Room:        inv.Room,
@@ -283,7 +308,7 @@ func (s *session) save() {
 		Fingerprint: inv.Fingerprint,
 		Name:        s.cl.Name,
 		Token:       s.cl.Token(),
-		Seq:         s.cl.Seq(),
+		Seq:         seq,
 	})
 	if err := s.cfg.Save(); err != nil {
 		fmt.Fprintln(os.Stderr, "grokbox: cannot save config: "+err.Error())

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/term"
 
@@ -113,7 +114,10 @@ func Run(ctx context.Context, cl *client.Client, backlog []proto.Message, opts O
 			}
 		})
 		if err != nil && ctx.Err() == nil {
-			notes <- "disconnected: " + err.Error()
+			select {
+			case notes <- "disconnected: " + err.Error():
+			case <-ctx.Done():
+			}
 		}
 	}()
 
@@ -143,7 +147,7 @@ func Run(ctx context.Context, cl *client.Client, backlog []proto.Message, opts O
 		case m := <-msgs:
 			t.print(t.format(m))
 		case n := <-notes:
-			t.print(t.dim("· " + n))
+			t.print(t.dim("· " + proto.OneLine(n)))
 		case k, ok := <-keys:
 			if !ok {
 				t.finish()
@@ -319,7 +323,9 @@ func (t *chat) readKeys(out chan<- key) {
 				}
 			}
 		default:
-			if r >= 0x20 {
+			// Not only C0: a pasted C1 byte or DEL would be echoed into the
+			// input line as the terminal command it is.
+			if !unicode.IsControl(r) {
 				out <- key{r: r}
 			}
 		}
@@ -514,7 +520,7 @@ func (t *chat) send(ctx context.Context, text string, action bool) {
 			_, err = t.cl.Say(ctx, text)
 		}
 		if err != nil && ctx.Err() == nil {
-			t.print(t.warn("not sent: " + err.Error()))
+			t.print(t.warn("not sent: " + proto.OneLine(err.Error())))
 		}
 	}
 	if !t.raw {
@@ -533,16 +539,16 @@ func (t *chat) showMembers(ctx context.Context) {
 	defer cancel()
 	members, err := t.cl.Members(ctx)
 	if err != nil {
-		t.print(t.warn("cannot list members: " + err.Error()))
+		t.print(t.warn("cannot list members: " + proto.OneLine(err.Error())))
 		return
 	}
 	names := make([]string, 0, len(members))
 	for _, m := range members {
 		if m.Name == t.cl.Name {
-			names = append(names, m.Name+" (you)")
+			names = append(names, proto.OneLine(m.Name)+" (you)")
 			continue
 		}
-		names = append(names, m.Name)
+		names = append(names, proto.OneLine(m.Name))
 	}
 	sort.Strings(names)
 	t.print(t.dim(fmt.Sprintf("in %s: %s", t.cl.Room, strings.Join(names, ", "))))
@@ -660,7 +666,7 @@ func (t *chat) headerLines(w int) []string {
 		return nil
 	}
 	inv := t.cl.Invite()
-	first := t.bold("grokbox") + t.dim("  "+inv.Room+"  ·  "+inv.Server)
+	first := t.bold("grokbox") + t.dim("  "+inv.Room+"  ·  "+proto.OneLine(inv.Server))
 	second := t.dim("you are " + t.cl.Name + "  ·  /help for commands  ·  ctrl-c to leave")
 
 	third := ""
@@ -692,18 +698,6 @@ func (t *chat) inputLocked(w int) (string, int) {
 		end = len(t.buf)
 	}
 	return t.dim(prompt) + string(t.buf[start:end]), len([]rune(prompt)) + (t.cur - start) + 1
-}
-
-// scrollBy moves the view, in rows. Positive is backwards through the
-// transcript.
-func (t *chat) scrollBy(rows int) {
-	t.mu.Lock()
-	t.scroll += rows
-	if t.scroll < 0 {
-		t.scroll = 0
-	}
-	t.mu.Unlock()
-	t.repaint()
 }
 
 // ------------------------------------------------------------- line fitting
@@ -768,8 +762,27 @@ func truncate(s string, w int) string {
 
 // wrap breaks a coloured line to the window width, at a space where there is
 // one. Continuations are indented, so a wrapped message reads as one thing
-// rather than as a new speaker.
+// rather than as a new speaker. A newline in the line always breaks it: sent
+// to the terminal as it is, it would move the cursor down without returning
+// it, and the rows under it would be drawn wherever it was left.
 func wrap(s string, w int) []string {
+	if strings.Contains(s, "\n") {
+		var out []string
+		for i, part := range strings.Split(s, "\n") {
+			if i == 0 {
+				out = append(out, wrapLine(part, w)...)
+				continue
+			}
+			for _, row := range wrapLine(part, w-2) {
+				out = append(out, "  "+row)
+			}
+		}
+		return out
+	}
+	return wrapLine(s, w)
+}
+
+func wrapLine(s string, w int) []string {
 	if w < 12 {
 		w = 12
 	}
@@ -845,6 +858,16 @@ func (t *chat) format(m proto.Message) string {
 		b.WriteString(t.dim(m.Time.Local().Format("15:04 ")))
 	}
 	mine := m.From == t.cl.Name
+	// Whatever the server relays, it reaches this terminal only as text: no
+	// escape sequence from the room is ever written out, and a tab — which
+	// jumps to wherever the terminal's tab stops are — becomes spaces.
+	m.From = proto.OneLine(m.From)
+	m.Text = strings.ReplaceAll(proto.StripControl(m.Text), "\t", "    ")
+	if !t.raw {
+		// Piped: the lines go out as they are, so indent the later lines of a
+		// message here, or the last could pass for somebody else speaking.
+		m.Text = strings.ReplaceAll(m.Text, "\n", "\n  ")
+	}
 
 	switch m.Kind {
 	case proto.KindJoin:

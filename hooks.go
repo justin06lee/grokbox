@@ -95,9 +95,11 @@ the server and never comes back: it is a credential that starts a run.`)
 	if *hookURL == "" {
 		return errors.New("which address? pass the webhook URL, e.g.\n  grokbox hook add https://api2.cursor.sh/automations/webhook/ID --token crsr_...")
 	}
-	if _, err := proto.CleanHookURL(*hookURL); err != nil {
+	cleaned, err := proto.CleanHookURL(*hookURL)
+	if err != nil {
 		return err
 	}
+	*hookURL = cleaned
 	if *key == "" {
 		fmt.Fprintln(os.Stderr, "grokbox: no --token given — the call will carry no Authorization header, which most webhooks refuse")
 	}

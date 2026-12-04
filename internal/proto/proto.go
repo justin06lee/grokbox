@@ -304,8 +304,30 @@ func ParseInvite(code string) (Invite, error) {
 	if in.Server == "" || in.Room == "" {
 		return in, errors.New("invite code is missing a server or room")
 	}
-	if _, err := url.Parse(in.Server); err != nil {
+	u, err := url.Parse(in.Server)
+	if err != nil {
 		return in, fmt.Errorf("invite code has a bad server address: %w", err)
+	}
+	// A server address with no scheme is completed by the caller; one with a
+	// scheme must be a web address with a host, or there is nothing to dial.
+	if strings.Contains(in.Server, "://") {
+		if u.Scheme != "https" && u.Scheme != "http" {
+			return in, errors.New("invite code has a bad server address: it must be http or https")
+		}
+		if u.Host == "" {
+			return in, errors.New("invite code has a bad server address: it names no host")
+		}
+		// A pinned certificate only means something over TLS. Accepting it
+		// on a plain-HTTP address would send the room key in the clear while
+		// looking, to the person holding the invite, as private as any other.
+		if in.Fingerprint != "" && u.Scheme != "https" {
+			return in, errors.New("invite code pins a certificate but points at a plain-HTTP address")
+		}
+	}
+	if in.Fingerprint != "" {
+		if sum, err := base64.RawURLEncoding.DecodeString(in.Fingerprint); err != nil || len(sum) != sha256.Size {
+			return in, errors.New("invite code carries a malformed certificate fingerprint")
+		}
 	}
 	return in, nil
 }
@@ -327,11 +349,32 @@ func CleanName(name string) (string, error) {
 		if unicode.IsControl(r) {
 			return "", errors.New("name cannot contain control characters")
 		}
+		if invisible(r) {
+			return "", errors.New("name cannot contain invisible or direction-changing characters")
+		}
 	}
 	if strings.Contains(name, "  ") {
 		return "", errors.New("name cannot contain double spaces")
 	}
 	return name, nil
+}
+
+// invisible reports the format characters that would let one name pass for
+// another: ones that draw nothing ("alice" and "alice\u200b" look the same)
+// and ones that reorder what follows them on screen. The joiners that emoji
+// sequences are built from are not among them.
+func invisible(r rune) bool {
+	switch {
+	case r == 0x200B, r == 0x2060, r == 0xFEFF, r == 0x00AD, r == 0x180E: // zero width, soft hyphen
+		return true
+	case r == 0x200E, r == 0x200F, r == 0x061C: // direction marks
+		return true
+	case r >= 0x202A && r <= 0x202E: // embeddings and overrides
+		return true
+	case r >= 0x2066 && r <= 0x2069: // isolates
+		return true
+	}
+	return false
 }
 
 // CleanRoom validates a room name: lowercase-friendly, no spaces, URL-safe.
@@ -365,6 +408,25 @@ func CleanText(text string) (string, error) {
 	if len([]rune(text)) > MaxTextLen {
 		return "", fmt.Errorf("message is longer than %d characters", MaxTextLen)
 	}
+	return StripControl(text), nil
+}
+
+// StripControl drops every control character except newline and tab, which
+// is what stops a line of text from carrying escape sequences — colour,
+// cursor movement, a new window title, a clipboard write — into whatever
+// terminal it is printed on. Text that came off the network goes through it
+// before it is shown, whoever claims to have cleaned it already.
+func StripControl(text string) string {
+	clean := true
+	for _, r := range text {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' || r == utf8.RuneError {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return text
+	}
 	var b strings.Builder
 	for _, r := range text {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
@@ -372,21 +434,41 @@ func CleanText(text string) (string, error) {
 		}
 		b.WriteRune(r)
 	}
-	return b.String(), nil
+	return b.String()
+}
+
+// OneLine is StripControl for places that hold a single line — a name, an
+// error, a notice — where a newline or a tab would be its own kind of forgery.
+func OneLine(text string) string {
+	text = StripControl(text)
+	if strings.ContainsAny(text, "\n\t") {
+		text = strings.NewReplacer("\r\n", " ", "\n", " ", "\t", " ").Replace(text)
+	}
+	return text
 }
 
 // NewKey mints a room key that is short enough to read out loud but too large
 // to guess: 4 groups of 4 characters from an unambiguous alphabet.
 func NewKey() string {
 	const alphabet = "abcdefghjkmnpqrstuvwxyz23456789" // no i/l/o/0/1
-	buf := make([]byte, 16)
-	mustRand(buf)
+	// Bytes at or past the last whole multiple of the alphabet are thrown
+	// away rather than folded back in, which would make the first few letters
+	// likelier than the rest.
+	const limit = 256 - 256%len(alphabet)
 	out := make([]byte, 0, 19)
-	for i, b := range buf {
-		if i > 0 && i%4 == 0 {
-			out = append(out, '-')
+	buf := make([]byte, 32)
+	for n := 0; n < 16; {
+		mustRand(buf)
+		for _, b := range buf {
+			if int(b) >= limit || n == 16 {
+				continue
+			}
+			if n > 0 && n%4 == 0 {
+				out = append(out, '-')
+			}
+			out = append(out, alphabet[int(b)%len(alphabet)])
+			n++
 		}
-		out = append(out, alphabet[int(b)%len(alphabet)])
 	}
 	return string(out)
 }

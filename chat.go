@@ -128,6 +128,9 @@ func cmdRead(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *limit < 0 {
+		return errors.New("--limit cannot be negative")
+	}
 	s, err := t.resolve(true)
 	if err != nil {
 		return err
@@ -251,7 +254,7 @@ func cmdMembers(ctx context.Context, args []string) error {
 		case m.Bot:
 			tag = "  (bot)" // has a hook registered: woken by mentions
 		}
-		fmt.Printf("%s%s\n", m.Name, tag)
+		fmt.Printf("%s%s\n", proto.OneLine(m.Name), tag)
 	}
 	return nil
 }
@@ -325,22 +328,28 @@ func writeMessage(w io.Writer, m proto.Message, asJSON, clock bool) error {
 }
 
 // plainLine renders a message for a pipe: no colour, no cursor tricks.
+//
+// Nothing from the room reaches the terminal unfiltered: control characters
+// are dropped, and the later lines of a multi-line message are indented, so
+// a message cannot end with a line that reads as somebody else speaking.
 func plainLine(m proto.Message, clock bool) string {
 	stamp := ""
 	if clock {
 		stamp = m.Time.Local().Format("15:04 ")
 	}
+	from := proto.OneLine(m.From)
+	text := strings.ReplaceAll(proto.StripControl(m.Text), "\n", "\n  ")
 	switch m.Kind {
 	case proto.KindJoin:
-		return stamp + "→ " + m.Text
+		return stamp + "→ " + text
 	case proto.KindLeave:
-		return stamp + "← " + m.Text
+		return stamp + "← " + text
 	case proto.KindSystem:
-		return stamp + "· " + m.Text
+		return stamp + "· " + text
 	case proto.KindAction:
-		return stamp + "* " + m.From + " " + m.Text
+		return stamp + "* " + from + " " + text
 	default:
-		return stamp + m.From + " › " + m.Text
+		return stamp + from + " › " + text
 	}
 }
 
