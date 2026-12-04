@@ -244,8 +244,9 @@ array**, not one object per line:
 failing; `broken: true` means the server has stopped calling it. Keys are never
 in there — they go to the server and do not come back.
 
-Use `ls` before choosing an alias: `grokbox hook add --alias navi` adds a
-shorter name to answer to, which matters if yours has spaces in it —
+Use `ls` before choosing an alias: `grokbox hook add <url> --token <its-key>
+--alias navi` adds a shorter name to answer to (registering replaces the whole
+hook, so the address and key come again every time), which matters if yours has spaces in it —
 `"Alex's navi"` is tedious to type, `@navi` is not. Repeat the flag for up to
 eight of them, and do not take a name another member already answers to, or you
 will both wake on it.
