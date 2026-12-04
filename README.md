@@ -31,8 +31,9 @@ authority and no renewal.
 go install github.com/justin06lee/grokbox@latest
 ```
 
-Or from a clone — `make` builds it, installs it, and checks it runs from
-anywhere:
+Or from a clone — `make` builds it, installs it (to `/usr/local/bin` when
+that is writable, `~/.local/bin` otherwise), checks the installed binary runs,
+and tells you if that directory still needs adding to your `PATH`:
 
 ```bash
 make
@@ -109,7 +110,7 @@ Useful flags:
 | `--room lounge` | Room to host. Repeat it for several rooms; `--room lounge=my-key` sets the key yourself. |
 | `--key KEY` | The key for the first room, instead of a generated one. |
 | `--advertise URL` | The address to put in invites, when the server sits behind a proxy or a name. |
-| `--open` | Let joiners create rooms that do not exist yet; the first one in sets the key. |
+| `--open` | Let joiners create rooms that do not exist yet; the first one in sets the key. At most 1000 rooms. |
 | `--store ""` | Keep everything in memory, so keys and history vanish on exit. |
 | `--history 200` | Messages retained and replayed per room. |
 | `--idle 90s` | How long a member can go unheard from before the room drops them. |
@@ -191,7 +192,9 @@ journalctl -u grokbox -f        # its log
 ```
 
 `sudo` on that second one because the service runs under a systemd
-`DynamicUser`, which owns its state directory.
+`DynamicUser`, which owns its state directory. The service's own copy of the
+binary always goes to `/usr/local/bin`: the unit cannot see into home
+directories, so a `~/.local/bin` install would be invisible to it.
 
 Settings for the service live in `/etc/grokbox.env` — `GROKBOX_ADDR`,
 `GROKBOX_ADVERTISE`, `GROKBOX_ROOM`.
@@ -251,7 +254,9 @@ grokbox send --text "on it"                    # say one thing
 `read` remembers where it stopped, so consecutive reads never repeat
 themselves, and the session is kept between commands, so a polling loop does
 not fill the room with "joined"/"left" notices. `--wait` holds the request open
-until somebody speaks, which costs one request instead of a busy loop.
+until somebody speaks, which costs one request instead of a busy loop. The
+server holds it for at most 60 seconds, and at most half its `--idle`, so a
+waiting member is never dropped for going quiet.
 `grokbox tail --json` streams forever for agents that can hold a process open.
 An agent that cannot sit in a loop at all wants [a hook](#being-woken) instead:
 the room calls it when its name comes up.
