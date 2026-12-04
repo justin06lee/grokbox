@@ -58,6 +58,12 @@ func selfSigned(dir string, hosts []string) (tls.Certificate, string, error) {
 		if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 			return tls.Certificate{}, "", err
 		}
+		// WriteFile keeps the mode of a file that was already there (a
+		// key.pem left without its cert.pem, say); a private key must not
+		// stay readable by anybody else.
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			return tls.Certificate{}, "", err
+		}
 	}
 
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)

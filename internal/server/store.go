@@ -20,8 +20,14 @@ import (
 type store struct {
 	dir string
 
-	mu    sync.Mutex
-	files map[string]*os.File
+	mu     sync.Mutex
+	files  map[string]*os.File
+	closed bool
+
+	// saveMu serialises the whole-file rewrites below. They share a fixed
+	// temporary name, so two at once could interleave their bytes into it
+	// and leave a file that no longer parses.
+	saveMu sync.Mutex
 }
 
 type roomRecord struct {
@@ -80,11 +86,7 @@ func (s *store) saveServerInfo(i serverInfo) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.serverPath() + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.serverPath())
+	return s.writeAtomic(s.serverPath(), append(b, '\n'))
 }
 
 func (s *store) loadServerInfo() (serverInfo, error) {
@@ -119,11 +121,7 @@ func (s *store) saveRooms(recs []roomRecord) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.roomsPath() + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.roomsPath())
+	return s.writeAtomic(s.roomsPath(), append(b, '\n'))
 }
 
 // loadHooks returns every hook this store holds, for every room.
@@ -154,11 +152,39 @@ func (s *store) saveHooks(recs []hookRecord) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.hooksPath() + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+	return s.writeAtomic(s.hooksPath(), append(b, '\n'))
+}
+
+// writeAtomic replaces path with data: written to a temporary file, flushed
+// to disk, then renamed over the original, so a crash leaves either the old
+// file or the new one and never an empty or half-written one.
+func (s *store) writeAtomic(path string, data []byte) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.hooksPath())
+	// A temporary file left behind by somebody else keeps its own mode
+	// through O_TRUNC; these files hold keys, so insist on 0600.
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // append writes one message to the room's transcript. Failures are reported
@@ -175,15 +201,43 @@ func (s *store) append(room string, m proto.Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.closed {
+		// The server is shutting down; reopening a file here would leak it.
+		return
+	}
 	f := s.files[room]
 	if f == nil {
 		f, err = os.OpenFile(s.transcriptPath(room), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
 			return
 		}
+		// A crash can leave the last line without its newline. Appending
+		// straight after it would glue the next message onto that torn
+		// line, and both would be skipped when the history is read back.
+		if torn(s.transcriptPath(room)) {
+			line = append([]byte{'\n'}, line...)
+		}
 		s.files[room] = f
 	}
 	f.Write(append(line, '\n'))
+}
+
+// torn reports whether a non-empty file does not end in a newline.
+func torn(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return false
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, st.Size()-1); err != nil {
+		return false
+	}
+	return last[0] != '\n'
 }
 
 // loadHistory returns the last n messages of a room's transcript.
@@ -197,7 +251,10 @@ func (s *store) loadHistory(room string, n int) []proto.Message {
 	}
 	defer f.Close()
 
-	ring := make([]proto.Message, 0, n)
+	// Keep up to 2n and compact back to the newest n when full: shifting
+	// the window by one on every line would make reading a long transcript
+	// quadratic in the history size.
+	ring := make([]proto.Message, 0, 2*n)
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	for sc.Scan() {
@@ -205,10 +262,13 @@ func (s *store) loadHistory(room string, n int) []proto.Message {
 		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
 			continue // skip a torn line rather than refusing to start
 		}
-		if len(ring) == n {
-			ring = append(ring[:0], ring[1:]...)
+		if len(ring) == 2*n {
+			ring = append(ring[:0], ring[n:]...)
 		}
 		ring = append(ring, m)
+	}
+	if len(ring) > n {
+		ring = append([]proto.Message(nil), ring[len(ring)-n:]...)
 	}
 	return ring
 }
@@ -220,5 +280,6 @@ func (s *store) Close() error {
 		f.Close()
 	}
 	s.files = map[string]*os.File{}
+	s.closed = true
 	return nil
 }

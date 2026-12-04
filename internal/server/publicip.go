@@ -52,15 +52,75 @@ func publicHost() (string, Reach) {
 // isGloballyRoutable reports whether the outside world could route to this
 // address. Carrier-grade NAT space counts as private: it is what an ISP or a
 // mesh hands out, and neither is reachable from the internet at large.
+//
+// It is also the check that keeps hooks off the server's own network, so it
+// errs on the side of "not public": special-purpose ranges that are not
+// reachable from the internet are refused, and an IPv6 address that only
+// wraps an IPv4 one (NAT64, 6to4, IPv4-compatible) is judged by the IPv4
+// address inside it — otherwise 64:ff9b::7f00:1 would be loopback in
+// disguise on any network with a NAT64 gateway.
 func isGloballyRoutable(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
 		return false
 	}
-	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1]&0xc0 == 64 {
-		return false // 100.64.0.0/10, RFC 6598
+	for _, n := range notRoutable {
+		if n.Contains(ip) {
+			return false
+		}
+	}
+	if inner := embeddedIPv4(ip); inner != nil {
+		return isGloballyRoutable(inner)
 	}
 	return ip.IsGlobalUnicast()
+}
+
+// notRoutable lists the special-purpose blocks (RFC 6890 and friends) that
+// the standard library's predicates let through as global unicast.
+var notRoutable = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{
+		"0.0.0.0/8",       // "this network"
+		"100.64.0.0/10",   // carrier-grade NAT, RFC 6598
+		"192.0.0.0/24",    // IETF protocol assignments
+		"192.0.2.0/24",    // TEST-NET-1
+		"198.18.0.0/15",   // benchmarking
+		"198.51.100.0/24", // TEST-NET-2
+		"203.0.113.0/24",  // TEST-NET-3
+		"240.0.0.0/4",     // reserved, and the broadcast address
+		"::/96",           // IPv4-compatible (deprecated)
+		"100::/64",        // discard
+		"64:ff9b:1::/48",  // local-use NAT64, RFC 8215
+		"2001:db8::/32",   // documentation
+		"fec0::/10",       // site-local (deprecated)
+	} {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, n)
+	}
+	return out
+}()
+
+// embeddedIPv4 returns the IPv4 address carried inside a well-known NAT64
+// (64:ff9b::/96) or 6to4 (2002::/16) address, or nil.
+func embeddedIPv4(ip net.IP) net.IP {
+	if ip.To4() != nil || len(ip) != net.IPv6len {
+		return nil
+	}
+	switch {
+	case ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b:
+		for _, b := range ip[4:12] {
+			if b != 0 {
+				return nil
+			}
+		}
+		return net.IPv4(ip[12], ip[13], ip[14], ip[15]) // 64:ff9b::/96, RFC 6052
+	case ip[0] == 0x20 && ip[1] == 0x02: // 2002::/16, RFC 3056
+		return net.IPv4(ip[2], ip[3], ip[4], ip[5])
+	}
+	return nil
 }
 
 // probe is one provider's way of being asked for the instance's public
