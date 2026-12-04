@@ -34,7 +34,13 @@ type Room struct {
 	Name   string // who you are in it
 
 	cl     *client.Client
-	cancel context.CancelFunc
+	cancel context.CancelFunc // set before the room is listed, never after
+
+	// gone is set by Leave. Anything still running for the room — a message
+	// being filed, a token being written back — checks it before touching
+	// client.json, or a room you left would be written back and rejoined at
+	// the next launch.
+	gone atomic.Bool
 
 	mu        sync.Mutex
 	history   []proto.Message
@@ -42,7 +48,8 @@ type Room struct {
 	unread    int
 	mentioned bool // an unread message named you
 	connected bool
-	note      string // last thing the connection said about itself
+	note      string    // last thing the connection said about itself
+	refreshed time.Time // when isBot last asked the server who is here
 }
 
 func (r *Room) snapshot(withHistory bool) RoomView {
@@ -234,12 +241,14 @@ func (m *Manager) adopt(p client.Profile, cl *client.Client, joined *proto.JoinR
 			cl.SetSeq(p.Seq)
 		}
 	}
-	r := &Room{ID: id, Server: strings.TrimRight(p.Server, "/"), Room: p.Room, Name: p.Name, cl: cl}
+	// The cancel func is in place before the room is listed: Leave may find
+	// the room the moment the lock is released, and a room it could not
+	// cancel would keep its stream — and its seat in the room — forever.
+	ctx, cancel := context.WithCancel(m.ctx)
+	r := &Room{ID: id, Server: strings.TrimRight(p.Server, "/"), Room: p.Room, Name: p.Name, cl: cl, cancel: cancel}
 	m.rooms = append(m.rooms, r)
 	m.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(m.ctx)
-	r.cancel = cancel
 	go m.run(ctx, r, joined)
 	return r
 }
@@ -326,7 +335,7 @@ func (m *Manager) arrived(r *Room, msg proto.Message) {
 	case proto.KindJoin, proto.KindLeave, proto.KindSystem:
 		m.refreshMembers(m.ctx, r)
 	}
-	m.app.Event.Emit("grokbox:message", map[string]any{"room": r.ID, "message": r.view(msg)})
+	m.emit("grokbox:message", map[string]any{"room": r.ID, "message": r.view(msg)})
 	m.publish(r)
 	m.save(r)
 
@@ -347,9 +356,23 @@ func (m *Manager) arrived(r *Room, msg proto.Message) {
 // definition of an agent. The member list is what the server last said; a
 // name it does not know is looked up again, since a bot that just joined and
 // registered its hook is exactly the case that would otherwise be missed.
+//
+// The lookup is held to one every few seconds per room: a backlog handed
+// over after a reconnect can carry dozens of lines from people who have
+// since left, and each would otherwise be its own request, one after
+// another, while the stream waits.
 func (m *Manager) isBot(r *Room, name string) bool {
 	if bot, known := r.member(name); known {
 		return bot
+	}
+	r.mu.Lock()
+	stale := time.Since(r.refreshed) > 5*time.Second
+	if stale {
+		r.refreshed = time.Now()
+	}
+	r.mu.Unlock()
+	if !stale {
+		return false
 	}
 	m.refreshMembers(m.ctx, r)
 	bot, _ := r.member(name)
@@ -411,9 +434,16 @@ func (m *Manager) publish(r *Room) {
 	if m.app == nil {
 		return
 	}
-	m.app.Event.Emit("grokbox:rooms", m.List())
+	m.emit("grokbox:rooms", m.List())
 	m.badge()
 	_ = r
+}
+
+// emit sends an event to the window, when there is one.
+func (m *Manager) emit(name string, data any) {
+	if m.app != nil {
+		m.app.Event.Emit(name, data)
+	}
 }
 
 // List is every room, most recently spoken in first.
@@ -487,10 +517,14 @@ func (m *Manager) notify(r *Room, msg proto.Message) {
 			return
 		}
 	}
+	// desktop.Notification's Title is the app and Subtitle the who-and-where:
+	// notify-send takes the subtitle as the summary line and the Windows
+	// balloon as its heading, so a title put in Title left both blank.
 	_ = desktop.Show(desktop.Notification{
-		Title: title,
-		Body:  body,
-		Group: "grokbox-" + r.Room,
+		Title:    "Grok Box",
+		Subtitle: title,
+		Body:     body,
+		Group:    "grokbox-" + r.Room,
 		// terminal-notifier is the only one of these that can act on a click;
 		// where it is installed, the notification brings the app back.
 		Exec: []string{"open", "-b", bundleID},
@@ -523,7 +557,7 @@ func (m *Manager) Open(id string) (RoomView, error) {
 	r.unread, r.mentioned = 0, false
 	r.mu.Unlock()
 	m.badge()
-	m.app.Event.Emit("grokbox:rooms", m.List())
+	m.emit("grokbox:rooms", m.List())
 	return m.dress(r.snapshot(true)), nil
 }
 
@@ -566,6 +600,12 @@ func (m *Manager) Join(invite, name string) (RoomView, error) {
 	}
 	in.Server = withScheme(in.Server)
 
+	// Already in it: open what is there. Joining again would take a second
+	// seat under the new name, and the room keeps only one client.
+	if r := m.find(roomID(in.Server, in.Room)); r != nil {
+		return m.dress(r.snapshot(false)), nil
+	}
+
 	// Prove the invite works before writing it down: a room in the sidebar
 	// that never connects is worse than an error on the button.
 	cl := client.New(in, name)
@@ -580,11 +620,22 @@ func (m *Manager) Join(invite, name string) (RoomView, error) {
 		Server: strings.TrimRight(in.Server, "/"), Room: in.Room, Key: in.Key,
 		Fingerprint: in.Fingerprint, Name: name, Token: cl.Token(), Seq: cl.Seq(),
 	}
-	m.persist(p)
 	// The membership just proved to work is the one the room keeps: joining a
 	// second time would show everyone a join, a leave and a join.
 	r := m.adopt(p, cl, resp)
-	m.app.Event.Emit("grokbox:rooms", m.List())
+	if r.cl != cl {
+		// Two joins of one room raced and the other one won. This seat is
+		// surplus: give it back rather than leave it holding a name until the
+		// server's idle timeout, and leave client.json to the room that runs.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = cl.Leave(ctx)
+		}()
+	} else {
+		m.save(r)
+	}
+	m.emit("grokbox:rooms", m.List())
 	return m.dress(r.snapshot(false)), nil
 }
 
@@ -601,9 +652,8 @@ func (m *Manager) Leave(id string) error {
 	if r == nil {
 		return errors.New("no such room")
 	}
-	if r.cancel != nil {
-		r.cancel()
-	}
+	r.gone.Store(true)
+	r.cancel()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -625,7 +675,7 @@ func (m *Manager) Leave(id string) error {
 
 	m.forget(r)
 	m.forgetPrefs(id)
-	m.app.Event.Emit("grokbox:rooms", m.List())
+	m.emit("grokbox:rooms", m.List())
 	m.badge()
 	return nil
 }
@@ -649,7 +699,7 @@ func (m *Manager) MarkUnread(id string) error {
 	}
 	r.mu.Unlock()
 	m.badge()
-	m.app.Event.Emit("grokbox:rooms", m.List())
+	m.emit("grokbox:rooms", m.List())
 	return nil
 }
 
@@ -679,7 +729,7 @@ func (m *Manager) SetFocus(focused bool) {
 		r.unread, r.mentioned = 0, false
 		r.mu.Unlock()
 		m.badge()
-		m.app.Event.Emit("grokbox:rooms", m.List())
+		m.emit("grokbox:rooms", m.List())
 	}
 }
 
@@ -687,19 +737,22 @@ func (m *Manager) Shutdown() { m.cancel() }
 
 // --------------------------------------------------------------- the config
 
+// save writes a room's membership back, re-reading the file first so a
+// `grokbox` command running in a terminal at the same time does not lose its
+// place. A room that has been left is not written: gone is checked under the
+// same lock forget takes, so a save racing Leave lands either before forget
+// removes it or not at all.
 func (m *Manager) save(r *Room) {
-	inv := r.cl.Invite()
-	m.persist(client.Profile{
-		Server: inv.Server, Room: inv.Room, Key: inv.Key, Fingerprint: inv.Fingerprint,
-		Name: r.cl.Name, Token: r.cl.Token(), Seq: r.cl.Seq(),
-	})
-}
-
-// persist writes one profile back, re-reading the file first so a `grokbox`
-// command running in a terminal at the same time does not lose its place.
-func (m *Manager) persist(p client.Profile) {
 	m.cfgMu.Lock()
 	defer m.cfgMu.Unlock()
+	if r.gone.Load() {
+		return
+	}
+	inv := r.cl.Invite()
+	p := client.Profile{
+		Server: inv.Server, Room: inv.Room, Key: inv.Key, Fingerprint: inv.Fingerprint,
+		Name: r.cl.Name, Token: r.cl.Token(), Seq: r.cl.Seq(),
+	}
 	cfg, err := client.LoadConfig()
 	if err != nil {
 		return

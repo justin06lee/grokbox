@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -75,8 +76,9 @@ func main() {
 	api := &API{m: rooms}
 
 	// show brings the window forward. Set once the window exists; wanted
-	// before that by the single-instance hook below.
-	var show func()
+	// before that by the single-instance hook below, which runs on a goroutine
+	// of its own — hence the atomic.
+	var showFn atomic.Pointer[func()]
 
 	app := application.New(application.Options{
 		// The name macOS shows: in the menu bar, the dock, and the
@@ -117,8 +119,8 @@ func main() {
 			// launcher icon is the only way back to a closed window when
 			// the desktop has no tray to click.
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
-				if show != nil {
-					show()
+				if show := showFn.Load(); show != nil {
+					(*show)()
 				}
 			},
 		},
@@ -162,10 +164,11 @@ func main() {
 		rooms.SetFocus(false)
 	})
 
-	show = func() {
+	show := func() {
 		window.Show()
 		window.Focus()
 	}
+	showFn.Store(&show)
 	// A clicked notification brings the window forward on the room it was
 	// about, whichever API raised it.
 	openRoom := func(id string) {

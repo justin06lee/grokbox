@@ -59,8 +59,10 @@ export function derive(name) {
 // leaves out is derived from the name.
 export function svg(name, look = {}) {
   const d = derive(name);
-  const shape = ART[look.shape] ? look.shape : d.shape;
-  const color = COLORS[look.color] ? look.color : d.color;
+  // Own keys only: `ART["constructor"]` is truthy, and would draw a function's
+  // source text into the markup below.
+  const shape = Object.hasOwn(ART, look.shape) ? look.shape : d.shape;
+  const color = Object.hasOwn(COLORS, look.color) ? look.color : d.color;
   const path = ART[shape];
   const eyeColor = color === "black" ? "#fff" : "var(--avatar-eyes)";
   const eye = (x, y) => `<rect x="${x}" y="${y}" width="7.5" height="16" rx="3.75" fill="${eyeColor}" transform="rotate(-18 ${x + 3.75} ${y + 8})"/>`;
@@ -77,9 +79,15 @@ export function svg(name, look = {}) {
 // otherwise. It works in place so the ids the window holds stay valid.
 export function paint(el, name, look = {}) {
   el.classList.add("avatar");
-  if (look.photo) {
+  // A photo is only ever a data: URL of a picture (Go inlines the file; the
+  // demo reads it with FileReader). It is set as a property, never spliced into
+  // markup, so nothing in it can close the attribute and become HTML.
+  if (typeof look.photo === "string" && look.photo.startsWith("data:image/")) {
     el.style.background = "";
-    el.innerHTML = `<img src="${look.photo}" alt="" />`;
+    const img = document.createElement("img");
+    img.alt = "";
+    img.src = look.photo;
+    el.replaceChildren(img);
     return el;
   }
   el.style.background = "";
